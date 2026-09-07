@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
     DEFAULTS,
+    SETTINGS_KEY,
+    EXT_PROMPT_KEY,
     KIND_PERSONA,
     accountKey,
     buildCarryoverBlock,
@@ -44,6 +46,7 @@ import {
     reasoningOverridesFrom,
     removeReply,
     restoreReply,
+    reconcileInteractions,
 } from '../src/core.js';
 
 const NOW = 1_700_000_000_000;
@@ -368,8 +371,8 @@ test('a quote can be answered, liked and reposted like any other comment', () =>
     const result = materializeRefresh(parsed, { accounts, posts: existingPosts, interactions: existingInteractions, settings: settings(), newId, now: NOW + 1 });
     assert.deepEqual(
         result.interactions.map(i => `${i.type}:${i.parentInteractionId}`),
-        ['reply:q1', 'like:q1', 'reply:null'],
-        'a quote is answerable; a plain repost is not',
+        ['reply:q1', 'like:q1'],
+        'a quote is answerable; a plain repost is rejected rather than retargeted',
     );
 });
 
@@ -692,9 +695,9 @@ test('materializeRefresh takes new strangers within the limit, lets them act, an
         ],
     };
     const result = materializeRefresh(parsed, { accounts, settings: settings(), newId, now: 5, strangerLimit: MAX_NEW_STRANGERS_PER_REFRESH });
-    assert.deepEqual(result.strangers.map(s => `${s.id}:${s.name}:@${s.handle}`), ['stranger-quiet_otto:Quiet Otto:@quiet_otto', 'stranger-ferry_jo:Ferry Jo:@ferry_jo']);
-    assert.deepEqual(result.posts.map(p => p.authorKey), ['character:a.png', 'ambient:stranger-quiet_otto'], 'one stranger post lands, the second is dropped');
-    assert.deepEqual(result.interactions.map(i => `${i.type}:${i.actorKey}`), ['reply:ambient:stranger-quiet_otto', 'like:ambient:stranger-ferry_jo']);
+    assert.deepEqual(result.strangers.map(s => `${s.id}:${s.name}:@${s.handle}`), ['id-1:Quiet Otto:@quiet_otto', 'id-2:Ferry Jo:@ferry_jo']);
+    assert.deepEqual(result.posts.map(p => p.authorKey), ['character:a.png', 'ambient:id-1'], 'one stranger post lands, the second is dropped');
+    assert.deepEqual(result.interactions.map(i => `${i.type}:${i.actorKey}`), ['reply:ambient:id-1', 'like:ambient:id-2']);
     assert.ok(result.warnings.some(w => /limit reached/.test(w)));
     assert.ok(result.warnings.some(w => /unknown handle/.test(w) && /nobody/.test(w)));
 
@@ -946,7 +949,8 @@ test('a reply parent must belong to the post being replied to', () => {
         { posts: [], interactions: [{ actorHandle: 'bo', type: 'reply', targetPostId: 'p2', content: 'child', parentInteractionId: 'r1' }], follows: [] },
         { posts: existingPosts, interactions: existingInteractions },
     );
-    assert.equal(crossPost.interactions[0].parentInteractionId, null);
+    assert.deepEqual(crossPost.interactions, [], 'a cross-post parent must not silently become a root reply');
+    assert.ok(crossPost.warnings.some(warning => /comment r1 not found on post p2/.test(warning)));
 
     const samePost = materialize(
         { posts: [], interactions: [{ actorHandle: 'bo', type: 'reply', targetPostId: 'p1', content: 'child', parentInteractionId: 'r1' }], follows: [] },
@@ -1134,7 +1138,7 @@ test('a malformed pollOptionIndex is never coerced into a vote for option zero',
         interactions: [],
         follows: [],
     };
-    for (const junk of [null, '', false, '1']) {
+    for (const junk of [null, '', false, '1', {}, { toString: null }, [], -1, 0.5]) {
         const result = materialize({
             ...parsed,
             interactions: [{ actorHandle: 'bo', type: 'vote', targetTempId: 't1', pollOptionIndex: junk }],
@@ -1377,4 +1381,469 @@ test('removing a reply takes its likes along, unthreads its children, and restor
     assert.deepEqual(back.map(item => item.id).sort(), ['child', 'like', 'other', 'r1']);
     assert.equal(back.find(item => item.id === 'child').parentInteractionId, 'r1');
     assert.deepEqual(rows.map(item => item.parentInteractionId), [null, 'r1', 'r1', null], 'input is never mutated');
+});
+
+// --- audit regressions ----------------------------------------------------
+
+test('settings normalisation never coerces JSON objects into numbers or text', () => {
+    const junk = JSON.parse('{"toString":null,"valueOf":null}');
+    const result = normalizeSettings({
+        quotas: { posts: junk, replies: [junk], reposts: true, likes: '7' },
+        active: { min: junk, max: junk, count: junk, mode: junk },
+        images: { perRefresh: junk },
+        carry: { hours: junk, items: junk, depth: junk },
+        history: { hours: junk, posts: junk, replies: junk },
+        concurrency: junk, catchUpHours: junk, maxTokens: junk, lastRefreshAt: junk,
+        sessions: { safe: {
+            personaId: junk, lastRefreshAt: junk, notificationsSeenAt: junk, timelineSeenAt: junk,
+            strangers: [
+                { id: junk, name: 'Bad id', handle: 'bad' },
+                { id: 'bad-name', name: junk, handle: 'bad' },
+                { id: 'bad-handle', name: 'Bad handle', handle: junk },
+                { id: 'stranger-legacy', name: 'Kept', handle: 'kept', bio: junk, location: junk, createdAt: junk },
+            ],
+            trends: [{ topic: junk }, { topic: 'Kept', posts: junk, createdAt: junk }],
+        } },
+    });
+    assert.deepEqual(result.quotas, { ...DEFAULTS.quotas, likes: 7 });
+    assert.deepEqual(result.active, DEFAULTS.active);
+    assert.deepEqual(result.history, DEFAULTS.history);
+    assert.deepEqual(result.carry, DEFAULTS.carry);
+    assert.equal(result.images.perRefresh, DEFAULTS.images.perRefresh);
+    assert.equal(result.concurrency, DEFAULTS.concurrency);
+    assert.equal(result.maxTokens, DEFAULTS.maxTokens);
+    assert.equal(result.catchUpHours, 0);
+    assert.equal(result.lastRefreshAt, 0);
+    const session = result.sessions.safe;
+    assert.equal(session.personaId, '');
+    assert.equal(session.lastRefreshAt + session.notificationsSeenAt + session.timelineSeenAt, 0);
+    assert.deepEqual(session.strangers, [{ id: 'stranger-legacy', name: 'Kept', handle: 'kept', bio: '', location: '', createdAt: 0 }]);
+    assert.equal(session.trends.length, 1);
+    assert.equal(session.trends[0].posts, 0);
+    assert.equal(normalizeSession({ id: junk }).id, '');
+    assert.deepEqual(normalizeSettings(JSON.parse(JSON.stringify(result))), result);
+    assert.equal(SETTINGS_KEY, 'SillyBunny-TwitterLike');
+    assert.equal(EXT_PROMPT_KEY, 'SillyBunny-TwitterLike');
+});
+
+test('settings dictionaries retain own special keys without inheriting phantom sessions', () => {
+    const source = JSON.parse(`{
+        "version": 2,
+        "profiles": {"__proto__": {"name": "Kept"}},
+        "follows": {"__proto__": ["character:a"]},
+        "sessions": {"__proto__": {"personaId": "__proto__"}, "constructor": {"personaId": "c"}, "toString": {"personaId": "t"}},
+        "activeSessionId": "constructor",
+        "activeSessionByPersona": {"__proto__": "__proto__", "c": "constructor", "t": "toString"}
+    }`);
+    const result = normalizeSettings(source);
+    for (const dictionary of [result.profiles, result.follows, result.sessions, result.activeSessionByPersona]) {
+        assert.equal(Object.getPrototypeOf(dictionary), Object.prototype);
+        assert.equal(Object.hasOwn(dictionary, '__proto__'), true);
+    }
+    assert.deepEqual(Object.keys(result.sessions), ['__proto__', 'constructor', 'toString']);
+    assert.equal(result.activeSessionId, 'constructor');
+    assert.equal(result.activeSessionByPersona.__proto__, '__proto__');
+    assert.equal(result.profiles.__proto__.name, 'Kept');
+    assert.deepEqual(result.follows.__proto__, ['character:a']);
+    const missing = normalizeSettings({ version: 2, sessions: {}, activeSessionId: 'toString', activeSessionByPersona: { me: 'constructor' } });
+    assert.equal(missing.activeSessionId, '');
+    assert.deepEqual(missing.activeSessionByPersona, {});
+    const prefix = 's'.repeat(120);
+    const collided = normalizeSettings({ sessions: { [`${prefix}a`]: { name: 'First' }, [`${prefix}b`]: { name: 'Second' } } });
+    assert.deepEqual(Object.keys(collided.sessions), [prefix]);
+    assert.equal(collided.sessions[prefix].name, 'First');
+});
+
+test('forgetting a stranger never reuses its identity when the same handle returns', () => {
+    const legacy = { id: 'stranger-echo', name: 'Echo', handle: 'echo' };
+    const posts = [{ id: 'old', authorKey: 'ambient:stranger-echo', body: 'Same words', createdAt: NOW }];
+    const parsed = {
+        posts: [{ authorHandle: 'echo', content: 'Same words' }], interactions: [], follows: [],
+        strangers: [{ name: 'New Echo', handle: 'echo' }],
+    };
+    const first = materialize(parsed, { posts, extra: { strangerLimit: 1 } });
+    const second = materialize(parsed, { posts, extra: { strangerLimit: 1 } });
+    assert.equal(first.posts.length, 1, 'old-account text does not belong to the new account');
+    assert.equal(first.strangers[0].id, 'id1', 'the supplied id allocator creates the identity');
+    assert.notEqual(first.strangers[0].id, second.strangers[0].id);
+    assert.notEqual(first.posts[0].authorKey, posts[0].authorKey);
+    assert.deepEqual(normalizeStrangers([legacy, ...first.strangers]).map(item => item.id), ['stranger-echo', 'id1']);
+    const accounts = deriveAccounts({ ambient: true, strangers: [legacy] });
+    const returning = materialize({ posts: [{ authorHandle: 'echo', content: 'Still me' }], interactions: [], follows: [] }, { accounts });
+    assert.equal(returning.posts[0].authorKey, 'ambient:stranger-echo');
+    assert.deepEqual(returning.strangers, [], 'existing identities are not reallocated');
+});
+
+test('new poll votes keep their original answer when options are deduplicated, removed or capped', () => {
+    const long = 'x'.repeat(120);
+    const cases = [
+        [['Tea', 'Tea', 'Coffee'], [0, 0, 1]],
+        [['', 'Tea', 'Coffee'], [null, 0, 1]],
+        [[null, { text: 'Tea' }, { text: 'Coffee' }, { text: { toString: null } }], [null, 0, 1, null]],
+        [['A', 'B', 'C', 'D', 'E', 'B'], [0, 1, 2, 3, null, 1]],
+        [[`${long}a`, `${long}b`, 'Other'], [0, 0, 1]],
+    ];
+    for (const [options, expected] of cases) {
+        for (const [index, mapped] of expected.entries()) {
+            const result = materialize({
+                posts: [{ tempId: 't', authorHandle: 'ada', content: 'Pick', poll: { question: 'Which?', options } }],
+                interactions: [{ actorHandle: 'bo', targetTempId: 't', type: 'vote', pollOptionIndex: index }], follows: [],
+            });
+            assert.equal(result.interactions[0]?.pollOptionIndex ?? null, mapped, `original option ${index} in ${JSON.stringify(options)}`);
+            assert.deepEqual(Object.keys(result.posts[0].poll), ['question', 'options'], 'index mapping is not persisted');
+            assert.deepEqual(result.posts[0].poll.options.map(option => option.id), result.posts[0].poll.options.map((_, i) => `option-${i}`));
+        }
+    }
+    const stored = [{ id: 'p', authorKey: 'character:ada.png', poll: { options: [{ text: 'Tea' }, { text: 'Tea' }, { text: 'Coffee' }] } }];
+    const result = materialize({ posts: [], interactions: [{ actorHandle: 'bo', targetPostId: 'p', type: 'vote', pollOptionIndex: 1 }], follows: [] }, { posts: stored });
+    assert.equal(result.interactions[0].pollOptionIndex, 1, 'existing polls are never reindexed');
+});
+
+test('model replies reject explicit invalid, absent, cross-post, non-answerable and self parents', () => {
+    const posts = [{ id: 'p', authorKey: 'character:ada.png' }, { id: 'other', authorKey: 'character:ada.png' }];
+    const interactions = [
+        { id: 'valid', postId: 'p', type: 'reply', actorKey: 'character:ada.png', content: 'Parent' },
+        { id: 'own', postId: 'p', type: 'reply', actorKey: 'character:bo.png', content: 'Own' },
+        { id: 'cross', postId: 'other', type: 'reply', actorKey: 'character:ada.png', content: 'Elsewhere' },
+        { id: 'plain', postId: 'p', type: 'repost', actorKey: 'character:ada.png', content: null },
+        { id: 'like', postId: 'p', type: 'like', actorKey: 'character:ada.png' },
+    ];
+    const draft = { actorHandle: 'bo', targetPostId: 'p', type: 'reply', content: 'Fresh' };
+    for (const parentInteractionId of ['missing', '', 'own', 'cross', 'plain', 'like', false, 0, {}, { toString: null }, []]) {
+        const result = materialize({ posts: [], interactions: [{ ...draft, parentInteractionId }, { ...draft, parentInteractionId: 'valid' }], follows: [] }, { posts, interactions });
+        assert.deepEqual(result.interactions.map(item => item.parentInteractionId), ['valid']);
+        assert.ok(result.warnings.length, 'rejection is reported and does not consume the text');
+    }
+    for (const parentInteractionId of [undefined, null]) {
+        const result = materialize({ posts: [], interactions: [{ ...draft, parentInteractionId }], follows: [] }, { posts, interactions });
+        assert.equal(result.interactions[0].parentInteractionId, null, 'an omitted or null parent explicitly targets the root');
+    }
+});
+
+test('every model interaction requires exactly one post target, with no fallback between fields', () => {
+    const poll = { question: 'Pick', options: ['A', 'B'] };
+    const posts = [{ id: 'p', authorKey: 'character:ada.png', poll: { options: [{ text: 'A' }, { text: 'B' }] } }];
+    const invalid = [
+        {}, { targetTempId: null, targetPostId: null },
+        { targetTempId: 't', targetPostId: 'p' },
+        { targetTempId: 'missing', targetPostId: 'p' },
+        { targetTempId: 't', targetPostId: 'missing' },
+        { targetTempId: '', targetPostId: 'p' },
+        { targetTempId: '' }, { targetPostId: '' },
+    ];
+    for (const type of ['reply', 'like', 'repost', 'vote']) {
+        for (const target of invalid) {
+            const result = materialize({
+                posts: [{ tempId: 't', authorHandle: 'ada', content: 'New', poll }],
+                interactions: [{ actorHandle: 'bo', type, content: 'Fresh', pollOptionIndex: 0, ...target }], follows: [],
+            }, { posts });
+            assert.deepEqual(result.interactions, [], `${type}: ${JSON.stringify(target)}`);
+            assert.ok(result.warnings.length);
+        }
+        const valid = materialize({
+            posts: [{ tempId: 't', authorHandle: 'ada', content: 'New', poll }],
+            interactions: [
+                { actorHandle: 'bo', type, content: 'New target', pollOptionIndex: 0, targetTempId: 't', targetPostId: null },
+                { actorHandle: 'bo', type, content: 'Old target', pollOptionIndex: 0, targetTempId: null, targetPostId: 'p' },
+            ], follows: [],
+        }, { posts });
+        assert.equal(valid.interactions.length, 2);
+    }
+    const vote = materialize({ posts: [], interactions: [{ actorHandle: 'bo', targetPostId: 'p', type: 'vote', pollOptionIndex: 0, parentInteractionId: 'r' }], follows: [] }, { posts });
+    assert.deepEqual(vote.interactions, [], 'votes cannot be retargeted from a comment to its post');
+});
+
+test('refresh parsing distinguishes malformed envelopes and rows from explicit empty activity', () => {
+    for (const raw of ['{}', '{"message":"nothing"}', '{"profiles":[]}']) {
+        assert.throws(() => parseRefreshResponse(raw), /no timeline arrays/);
+    }
+    for (const raw of ['[]', '[{"posts":[]}]', '[{"posts":[]},', '\`\`\`json\n[{"posts":[]}]\n\`\`\`']) {
+        assert.throws(() => parseRefreshResponse(raw), /not JSON/, 'an array cannot be salvaged into its first child');
+    }
+    for (const key of ['posts', 'interactions', 'follows', 'strangers', 'trends']) {
+        for (const value of [null, {}, 1, false, '[]']) {
+            assert.throws(() => parseRefreshResponse(JSON.stringify({ [key]: value })), /must be an array/);
+            assert.throws(() => parseRefreshResponse(JSON.stringify({ posts: [], [key]: value })), /must be an array/);
+        }
+        for (const item of [null, [], 1, false]) {
+            assert.throws(() => parseRefreshResponse(JSON.stringify({ [key]: [item] })), /invalid item/);
+        }
+        const empty = parseRefreshResponse(JSON.stringify({ [key]: [] }));
+        assert.deepEqual(empty, { posts: [], interactions: [], follows: [], strangers: [], trends: [], salvaged: false });
+    }
+    assert.throws(() => parseRefreshResponse({ toString: null }), error => error.constructor === Error && /not JSON text/.test(error.message));
+    assert.deepEqual(parseRefreshResponse('{"trends":["bare topic"]}').trends, ['bare topic']);
+});
+
+test('model text and identity fields reject objects and other non-strings without coercion', () => {
+    const cases = [
+        ['posts', { authorHandle: 'ada', tempId: 't', content: 'Safe', imagePrompt: null }, ['authorHandle', 'tempId', 'content', 'imagePrompt']],
+        ['interactions', { actorHandle: 'bo', type: 'reply', targetPostId: 'p', content: 'Safe' }, ['actorHandle', 'type', 'targetPostId', 'targetTempId', 'parentInteractionId', 'content']],
+        ['follows', { actorHandle: 'ada', targetHandle: 'bo' }, ['actorHandle', 'targetHandle']],
+        ['strangers', { name: 'New', handle: 'new', bio: '', location: '' }, ['name', 'handle', 'bio', 'location']],
+    ];
+    for (const [key, draft, fields] of cases) {
+        for (const field of fields) {
+            for (const junk of [{}, { toString: null, valueOf: null }, [], 42, false]) {
+                const parsed = { posts: [], interactions: [], follows: [], strangers: [], [key]: [{ ...draft, [field]: junk }] };
+                assert.throws(() => parseRefreshResponse(JSON.stringify(parsed)), error => error.constructor === Error && /invalid item/.test(error.message));
+                const result = materialize(parsed, { posts: [{ id: 'p', authorKey: 'character:ada.png' }], extra: { strangerLimit: 2 } });
+                assert.deepEqual(result[key], [], `${key}.${field}=${JSON.stringify(junk)}`);
+                assert.ok(result.warnings.some(warning => /invalid text fields/.test(warning)));
+            }
+        }
+    }
+    const accounts = makeAccounts();
+    const profile = { entityId: 'ada.png', name: 'Ada', handle: 'ada', bio: '', location: '' };
+    for (const field of Object.keys(profile)) {
+        assert.deepEqual(parseProfileResponse(JSON.stringify({ profiles: [{ ...profile, [field]: { toString: null } }] }), accounts), {});
+    }
+    const poll = materialize({ posts: [{ authorHandle: 'ada', content: 'Safe', poll: { question: {}, options: ['A', 'B'] } }], interactions: [], follows: [] });
+    assert.equal(poll.posts[0].poll, null);
+});
+
+test('fenced, wrapped, comma-repaired and truncated JSON preserve literal reasoning tags', () => {
+    const content = 'Say "<think>keep this</think>" and <reasoning>keep that</reasoning>\\path';
+    const post = { tempId: 't', authorHandle: 'ada', content };
+    const json = JSON.stringify({ posts: [post] });
+    const fence = `\`\`\`json\n${json}\n\`\`\``;
+    for (const raw of [
+        fence,
+        `Here it is: ${fence}`,
+        `Before: "unfinished prose\n${fence}`,
+        `<think>Discard this { incomplete thought.</think>\n${fence}`,
+        `<thinking>\`\`\`json\n{"posts":[{"content":"example only"}]}\n\`\`\`</thinking>\n${fence}`,
+        `<reflection>Discard this.</reflection>\n${json} trailing prose`,
+    ]) {
+        assert.equal(parseRefreshResponse(raw).posts[0].content, content);
+    }
+    for (const raw of [
+        `${json.slice(0, -2)},]}`,
+        `Before: "unfinished prose\n${json.slice(0, -2)},]}`,
+        `Before: "unfinished prose\n\`\`\`json\n${json.slice(0, -2)},]}\n\`\`\``,
+    ]) {
+        const repaired = parseRefreshResponse(raw);
+        assert.equal(repaired.salvaged, true);
+        assert.equal(repaired.posts[0].content, content);
+    }
+    const truncated = parseRefreshResponse(`<think>Ignore { this.</think>\n\`\`\`json\n{"posts":[${JSON.stringify(post)},{"content":"cut <think>unfinished`);
+    assert.equal(truncated.salvaged, true);
+    assert.deepEqual(truncated.posts, [post]);
+});
+
+test('timeline reply records show their parent and retain immediate omitted parent context', () => {
+    const posts = [{ id: 'p', authorKey: 'character:ada.png', body: 'Root', createdAt: NOW }];
+    const interactions = [
+        { id: 'ancestor', postId: 'p', type: 'reply', actorKey: 'character:bo.png', content: 'Oldest', createdAt: NOW },
+        { id: 'parent', postId: 'p', type: 'reply', actorKey: 'character:ada.png', content: 'Parent {{macro}}\nsecond line', parentInteractionId: 'ancestor', createdAt: NOW + 1 },
+        { id: 'child', postId: 'p', type: 'reply', actorKey: 'character:bo.png', content: 'Answer', parentInteractionId: 'parent', createdAt: NOW + 2 },
+        { id: 'sibling', postId: 'p', type: 'reply', actorKey: 'character:bo.png', content: 'Another answer', parentInteractionId: 'parent', createdAt: NOW + 3 },
+    ];
+    const timeline = formatTimeline(posts, interactions, makeAccounts(), { now: NOW + 4, maxReplies: 2 });
+    assert.match(timeline, /replyId=child @bo parentInteractionId=parent: Answer/);
+    assert.match(timeline, /parent-context replyId=parent @ada parentInteractionId=ancestor: Parent/);
+    assert.equal((timeline.match(/parent-context /g) ?? []).length, 1, 'a shared omitted parent is shown once');
+    assert.doesNotMatch(timeline, /Oldest|\{\{macro\}\}/);
+    assert.match(timeline, /\n    \| second line/);
+    assert.doesNotMatch(formatTimeline(posts, interactions, makeAccounts(), { now: NOW + 4, maxReplies: 0 }), /replyId=/);
+});
+
+test('reply and quote mentions and followed quotes notify once, with direct activity taking precedence', () => {
+    const me = 'persona:me.png';
+    const followed = 'character:bo.png';
+    const posts = [{ id: 'p', authorKey: 'character:ada.png' }, { id: 'mine', authorKey: me }];
+    const rows = [
+        ['reply-mention', 'reply', 'p', null, '@me look'],
+        ['quote-mention', 'repost', 'p', null, '@Me look'],
+        ['followed-quote', 'repost', 'p', null, 'A quote'],
+        ['direct-reply', 'reply', 'mine', null, '@me look'],
+        ['direct-quote', 'repost', 'mine', null, '@me look'],
+        ['comment-quote', 'repost', 'p', 'my-comment', '@me look'],
+        ['ordinary-reply', 'reply', 'p', null, 'Unrelated'],
+        ['plain-repost', 'repost', 'p', null, null],
+        ['email', 'reply', 'p', null, 'email@me.com'],
+    ];
+    const interactions = rows.map(([id, type, postId, parentInteractionId, content], index) => ({ id, type, postId, parentInteractionId, content, actorKey: followed, createdAt: index + 1 }));
+    interactions.push({ id: 'my-comment', type: 'reply', postId: 'p', actorKey: me, content: '@me', createdAt: 10 });
+    const groups = buildNotifications({ posts, interactions, personaKey: me, personaHandle: 'me', following: [followed] });
+    assert.deepEqual(groups.posts.map(item => `${item.kind}:${item.interactionId}`), ['post:followed-quote', 'mention:quote-mention', 'mention:reply-mention']);
+    assert.deepEqual(groups.replies.map(item => item.id), ['direct-reply']);
+    assert.deepEqual(groups.likes.map(item => item.id), ['comment-quote', 'direct-quote']);
+    assert.equal(countUnseen(groups, 0), 6);
+    assert.equal(new Set(Object.values(groups).flat().map(item => item.id)).size, 6);
+});
+
+test('an existing quote prevents repeated posts, replies and quote text only for its own author', () => {
+    const posts = [{ id: 'p', authorKey: 'character:ada.png', body: 'Root' }, { id: 'other', authorKey: 'character:ada.png', body: 'Other root' }];
+    const interactions = [{ id: 'q', postId: 'p', type: 'repost', actorKey: 'character:bo.png', content: 'Already said', parentInteractionId: null }];
+    const result = materialize({
+        posts: [{ authorHandle: 'bo', content: '  ALREADY SAID  ' }, { authorHandle: 'ada', content: 'Already said' }],
+        interactions: [
+            { actorHandle: 'bo', targetPostId: 'other', type: 'reply', content: 'already said' },
+            { actorHandle: 'bo', targetPostId: 'other', type: 'repost', content: 'already said' },
+            { actorHandle: 'bo', targetPostId: 'other', type: 'reply', content: 'A new thought' },
+        ], follows: [],
+    }, { posts, interactions });
+    assert.deepEqual(result.posts.map(post => post.authorKey), ['character:ada.png']);
+    assert.deepEqual(result.interactions.map(item => [item.type, item.content]), [['repost', null], ['reply', 'A new thought']]);
+});
+
+test('likes and votes share one accepted-item quota in either order', () => {
+    const posts = [{ id: 'p', authorKey: 'character:ada.png', poll: { options: [{ text: 'A' }, { text: 'B' }] } }];
+    const config = settings({ quotas: { posts: 0, replies: 1, reposts: 1, likes: 1 } });
+    for (const types of [['like', 'vote'], ['vote', 'like']]) {
+        const result = materialize({ posts: [], interactions: [
+            { actorHandle: 'bo', targetPostId: 'p', type: 'vote', pollOptionIndex: 99 },
+            ...types.map(type => ({ actorHandle: 'bo', targetPostId: 'p', type, pollOptionIndex: 0 })),
+            { actorHandle: 'bo', targetPostId: 'p', type: 'reply', content: 'Separate quota' },
+            { actorHandle: 'bo', targetPostId: 'p', type: 'repost' },
+        ], follows: [] }, { posts, settings: config });
+        assert.deepEqual(result.interactions.map(item => item.type), [types[0], 'reply', 'repost']);
+    }
+    const accounts = makeAccounts();
+    assert.match(buildContextMessage({ accounts, active: accounts, settings: config, now: NOW }), /likes and poll votes combined: at most 1/);
+});
+
+test('rejected stranger posts do not consume the allowance before a valid post arrives', () => {
+    const accounts = deriveAccounts({ ambient: true, strangers: [{ id: 'legacy', name: 'Sam', handle: 'sam' }] });
+    const result = materialize({ posts: [
+        { authorHandle: 'sam', content: '' },
+        { authorHandle: 'sam', content: 'Already posted #Topic' },
+        { authorHandle: 'sam', content: 'Missing the topic' },
+        { authorHandle: 'sam', content: { toString: null } },
+        { authorHandle: 'sam', content: 'Accepted #Topic' },
+        { authorHandle: 'sam', content: 'Over the limit #Topic' },
+    ], interactions: [], follows: [] }, {
+        accounts,
+        posts: [{ id: 'p', authorKey: 'ambient:legacy', body: 'Already posted #Topic' }],
+        extra: { requiredTopic: '#Topic', strangerPostLimit: 1 },
+    });
+    assert.deepEqual(result.posts.map(post => post.body), ['Accepted #Topic']);
+});
+
+test('reply removal follows nested quotes and reactions but retains reply descendants and their reactions', () => {
+    const posts = [{ id: 'p', authorKey: 'persona:me' }];
+    const entries = [
+        ['q2', 'repost', 'q1'], ['l2', 'like', 'q2'], ['c2', 'reply', 'q2'],
+        ['root', 'reply', null], ['l0', 'like', 'root'], ['q1', 'repost', 'root'],
+        ['l1', 'like', 'q1'], ['c1', 'reply', 'q1'], ['c0', 'reply', 'root'],
+        ['grandchild', 'reply', 'c0'], ['grandchild-like', 'like', 'grandchild'], ['surviving-quote', 'repost', 'c0'],
+    ];
+    const rows = entries.map(([id, type, parentInteractionId]) => Object.freeze({ id, type, parentInteractionId, postId: 'p', actorKey: `historical:${id}`, content: type === 'like' ? null : id }));
+    const taken = removeReply(Object.freeze(rows), 'root');
+    assert.deepEqual(taken.removed.map(item => item.id), ['q2', 'l2', 'root', 'l0', 'q1', 'l1']);
+    assert.deepEqual(taken.parents, { c2: 'q2', c1: 'q1', c0: 'root' });
+    assert.deepEqual(taken.unthreaded, ['c2', 'c1', 'c0']);
+    assert.deepEqual(taken.interactions.map(item => [item.id, item.parentInteractionId]), [
+        ['c2', null], ['c1', null], ['c0', null], ['grandchild', 'c0'], ['grandchild-like', 'grandchild'], ['surviving-quote', 'c0'],
+    ]);
+    const restored = restoreReply(taken.interactions, 'root', taken, posts);
+    assert.deepEqual([...restored].sort((a, b) => a.id.localeCompare(b.id)), [...rows].sort((a, b) => a.id.localeCompare(b.id)));
+    assert.deepEqual(restoreReply(restored, 'root', taken, posts), restored, 'repeating undo cannot duplicate ids');
+    assert.deepEqual(rows.map(item => item.parentInteractionId), entries.map(entry => entry[2]), 'inputs were not changed');
+});
+
+test('reply restore keeps newer rows and parent changes and cannot restore a deleted root post', () => {
+    const rows = [
+        { id: 'r', postId: 'p', type: 'reply', actorKey: 'persona:me', content: 'Original', parentInteractionId: null },
+        { id: 'c', postId: 'p', type: 'reply', actorKey: 'historical:someone', content: 'Child', parentInteractionId: 'r' },
+        { id: 'l', postId: 'p', type: 'like', actorKey: 'historical:someone', parentInteractionId: 'r' },
+    ];
+    const taken = removeReply(rows, 'r');
+    const current = [
+        { ...rows[1], parentInteractionId: 'new-parent' },
+        { ...rows[0], content: 'Edited' },
+        { ...rows[0], id: 'new-parent', content: 'New parent' },
+        { ...rows[2], id: 'new-like' },
+        { id: 'other', postId: 'other-post', type: 'reply', actorKey: 'persona:me', content: 'Unrelated' },
+    ];
+    const posts = [{ id: 'p' }, { id: 'other-post' }];
+    const restored = restoreReply(current, 'r', taken, posts);
+    assert.equal(restored.find(item => item.id === 'r').content, 'Edited');
+    assert.equal(restored.find(item => item.id === 'c').parentInteractionId, 'new-parent');
+    assert.deepEqual(restored.filter(item => item.type === 'like').map(item => item.id), ['new-like']);
+    assert.deepEqual(restoreReply([current.at(-1)], 'r', taken, [{ id: 'other-post' }]), [current.at(-1)]);
+    const legacyUndo = { removed: taken.removed, unthreaded: taken.unthreaded };
+    assert.equal(restoreReply(taken.interactions, 'r', legacyUndo).find(item => item.id === 'c').parentInteractionId, 'r');
+    const reparented = restoreReply([...taken.interactions, { ...rows[0], parentInteractionId: 'c' }], 'r', taken, posts);
+    assert.equal(reparented.find(item => item.id === 'c').parentInteractionId, null, 'undo does not introduce a cycle');
+});
+
+test('stored interaction repair detaches broken replies and drops dependent reactions regardless of input order', () => {
+    const posts = [{ id: 'p' }, { id: 'other' }];
+    const rows = [
+        { id: 'descendant-like', type: 'like', parentInteractionId: 'bad-quote' },
+        { id: 'descendant-quote', type: 'repost', content: 'Nested', parentInteractionId: 'bad-quote' },
+        { id: 'child', type: 'reply', content: 'Keep', parentInteractionId: 'descendant-quote' },
+        { id: 'bad-quote', type: 'repost', content: 'Missing target', parentInteractionId: 'missing' },
+        { id: 'bad-reply', type: 'reply', content: 'Keep too', parentInteractionId: 'missing' },
+        { id: 'other-parent', type: 'reply', content: 'Elsewhere', postId: 'other' },
+        { id: 'cross-reply', type: 'reply', content: 'Keep cross-post text', parentInteractionId: 'other-parent' },
+        { id: 'cross-like', type: 'like', parentInteractionId: 'other-parent' },
+        { id: 'plain', type: 'repost', content: null },
+        { id: 'not-answerable', type: 'reply', content: 'Keep text', parentInteractionId: 'plain' },
+        { id: 'kept-like', type: 'like', parentInteractionId: 'child' },
+        { id: 'lost-post', type: 'reply', postId: 'gone', content: 'No root' },
+    ].map(item => ({ postId: 'p', actorKey: `historical:${item.id}`, parentInteractionId: null, ...item }));
+    const before = structuredClone(rows);
+    const result = reconcileInteractions(posts, rows);
+    assert.deepEqual(result.map(item => item.id), ['child', 'bad-reply', 'other-parent', 'cross-reply', 'plain', 'not-answerable', 'kept-like']);
+    assert.ok(result.filter(item => item.type === 'reply').every(item => item.parentInteractionId === null));
+    assert.equal(result.at(-1).parentInteractionId, 'child');
+    assert.deepEqual(reconcileInteractions(posts, result), result, 'repair is idempotent');
+    assert.deepEqual(rows, before);
+});
+
+test('stored interaction repair breaks self and longer cycles without recursion', () => {
+    const posts = [{ id: 'p' }];
+    const rows = [
+        ['self', 'reply', 'self'], ['a', 'reply', 'b'], ['b', 'reply', 'a'],
+        ['q1', 'repost', 'q2'], ['q2', 'repost', 'q1'], ['child', 'reply', 'q1'], ['like', 'like', 'q1'],
+    ].map(([id, type, parentInteractionId]) => ({ id, type, parentInteractionId, actorKey: `historical:${id}`, postId: 'p', content: type === 'like' ? null : id }));
+    const result = reconcileInteractions(posts, rows);
+    assert.deepEqual(result.map(item => item.id), ['self', 'a', 'b', 'child']);
+    const byId = new Map(result.map(item => [item.id, item]));
+    for (const item of result) {
+        const seen = new Set();
+        let current = item;
+        while (current) {
+            assert.equal(seen.has(current.id), false);
+            seen.add(current.id);
+            current = byId.get(current.parentInteractionId);
+        }
+    }
+    const deep = Array.from({ length: 12000 }, (_, i) => ({ id: `r${i}`, type: 'reply', postId: 'p', actorKey: 'historical:x', content: 'Repeated human text', parentInteractionId: i < 11999 ? `r${i + 1}` : null }));
+    assert.deepEqual(reconcileInteractions(posts, deep), deep, 'long valid reply chains do not use the call stack');
+    const quotes = deep.map(item => ({ ...item, type: 'repost' }));
+    assert.equal(removeReply(quotes, 'r11999').interactions.length, 0, 'deletion follows an entire quote chain in reverse order');
+});
+
+test('stored repair validates votes and deduplicates reactions without model-only restrictions', () => {
+    const me = 'persona:me';
+    const posts = [{ id: 'p', authorKey: me, poll: { options: Array.from({ length: 5 }, (_, i) => ({ text: `Option ${i}` })) } }, { id: 'plain', authorKey: me }];
+    const rows = [
+        { id: 'parent', type: 'reply', content: 'Repeated', parentInteractionId: null },
+        { id: 'self-reply', type: 'reply', content: 'Repeated', parentInteractionId: 'parent' },
+        { id: 'repeated-reply', type: 'reply', content: 'Repeated', parentInteractionId: 'parent' },
+        { id: 'self-like', type: 'like', parentInteractionId: null },
+        { id: 'duplicate-like', type: 'like', parentInteractionId: null },
+        { id: 'comment-like', type: 'like', parentInteractionId: 'parent' },
+        { id: 'self-quote', type: 'repost', content: 'Repeated', parentInteractionId: 'parent' },
+        { id: 'duplicate-quote', type: 'repost', content: 'Other words', parentInteractionId: 'parent' },
+        { id: 'invalid-vote', type: 'vote', pollOptionIndex: 99 },
+        { id: 'valid-vote', type: 'vote', pollOptionIndex: 4 },
+        { id: 'duplicate-vote', type: 'vote', pollOptionIndex: 0 },
+        { id: 'comment-vote', type: 'vote', pollOptionIndex: 0, parentInteractionId: 'parent', actorKey: 'historical:comment-voter' },
+        { id: 'no-poll', type: 'vote', pollOptionIndex: 0, postId: 'plain' },
+        { id: 'historical-like', type: 'like', actorKey: 'ambient:stranger-forgotten' },
+    ].map(item => ({ actorKey: me, postId: 'p', parentInteractionId: null, ...item }));
+    const invalidIndices = [null, '', '0', false, {}, { toString: null }, [], -1, 0.5];
+    rows.push(...invalidIndices.map((pollOptionIndex, i) => ({ id: `bad${i}`, postId: 'p', type: 'vote', actorKey: `historical:${i}`, pollOptionIndex })));
+    rows.push({ ...rows[0], content: 'Duplicate id must not replace the original' }, null, { id: 'bad-type', postId: 'p', actorKey: me, type: 'constructor' });
+    const result = reconcileInteractions(posts, rows);
+    assert.deepEqual(result.map(item => item.id), ['parent', 'self-reply', 'repeated-reply', 'self-like', 'comment-like', 'self-quote', 'valid-vote', 'historical-like']);
+    assert.equal(result.find(item => item.id === 'valid-vote').pollOptionIndex, 4, 'saved polls are not subject to the model option cap');
+    assert.equal(result[0].content, 'Repeated');
+    assert.deepEqual(reconcileInteractions(posts, result), result);
+    assert.deepEqual(reconcileInteractions(null, rows), []);
 });

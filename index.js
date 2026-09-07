@@ -1,9 +1,11 @@
 // Boot and teardown only. Host I/O lives in src/api.js, DOM in src/ui.js, logic in src/core.js.
 
-import { applyCarryover, clearCarryover, ensureActiveSession, flushFeed, getSettings, loadFeed } from './src/api.js';
+import { applyCarryover, clearCarryover, ensureActiveSession, flushFeed, getSettings, initializeStorage, loadFeed } from './src/api.js';
 import { closeFeed, mountAll, unmountAll } from './src/ui.js';
 
 let active = false;
+let lifecycleEpoch = 0;
+let startupTask;
 let carryoverEpoch = 0;
 const subscriptions = [];
 
@@ -42,12 +44,19 @@ async function syncCarryover() {
         return;
     }
     const epoch = ++carryoverEpoch;
+    if (!getSettings().carry.enabled) {
+        clearCarryover();
+        return;
+    }
     let sessionId = '';
     let identity = contextIdentity(sessionId);
     const isCurrent = () => active
         && epoch === carryoverEpoch
-        && identity === contextIdentity(sessionId);
+        && identity === contextIdentity(sessionId)
+        && getSettings().carry.enabled;
     try {
+        await initializeStorage();
+        if (!isCurrent()) return;
         const session = ensureActiveSession();
         sessionId = session.id;
         identity = contextIdentity(sessionId);
@@ -69,14 +78,15 @@ async function closeAndSyncCarryover(closeOptions) {
     if (!active) {
         return;
     }
+    const epoch = ++carryoverEpoch;
+    clearCarryover();
     try {
         await closeFeed(closeOptions);
     } catch (error) {
-        clearCarryover();
         console.error('[Hopper] could not save the timeline before changing context', error);
         return;
     }
-    if (active) {
+    if (active && epoch === carryoverEpoch) {
         await syncCarryover();
     }
 }
@@ -89,19 +99,27 @@ function start() {
     // probing individual APIs; optional features check at their point of use.
     const context = ctx();
     active = true;
+    const epoch = ++lifecycleEpoch;
 
     try {
         subscribe(context.eventTypes.APP_READY, () => mountAll());
         subscribe(context.eventTypes.CHAT_CHANGED, () => closeAndSyncCarryover());
         subscribe(context.eventTypes.PERSONA_CHANGED, () => closeAndSyncCarryover({ allowExpectedPersonaSwitch: true }));
         subscribe(context.eventTypes.PERSONA_UPDATED, () => syncCarryover());
-        subscribe(context.eventTypes.GENERATION_AFTER_COMMANDS, () => syncCarryover());
+        subscribe(context.eventTypes.GENERATION_AFTER_COMMANDS, async () => {
+            // Startup also builds a prompt; it must finish before the host can generate.
+            if (getSettings().carry.enabled) await startupTask;
+            if (active && epoch === lifecycleEpoch) await syncCarryover();
+        });
 
         // APP_READY is sticky in the host, but enabling after load still needs a direct mount.
         if (document.getElementById('send_form')) {
             mountAll();
-            syncCarryover();
         }
+        // Load shared settings once; disabled carryover adds no storage work to chat generation.
+        startupTask = initializeStorage().then(() => active && epoch === lifecycleEpoch && syncCarryover()).catch(error => {
+            console.warn('[Hopper] storage is unavailable; open Hopper for recovery options', error);
+        });
     } catch (error) {
         active = false;
         unsubscribeAll();
@@ -117,13 +135,14 @@ function stop() {
     carryoverEpoch += 1;
     try {
         unsubscribeAll();
-        ctx().setExtensionPrompt('SillyBunny-TwitterLike', '', 1, 1, false, 0);
+        clearCarryover();
     } catch (error) {
         console.error('[Hopper] teardown had a problem', error);
     }
-    const finalSave = flushFeed().catch(error => console.error('[Hopper] final save failed', error));
+    const finalSave = closeFeed();
+    void finalSave.catch(error => console.error('[Hopper] final save failed; browser recovery retained', error));
     unmountAll();
-    // The host may or may not await disable(), but nothing is left dangling either way.
+    // The host can time out teardown; recovery is recorded before any server save.
     return finalSave;
 }
 

@@ -41,6 +41,8 @@ The idea comes from the Noodle in [Marinara Engine](https://github.com/Pasta-Dev
 - Profiles with Posts, Reposts, Likes and Media; follow or unfollow from there.
 - Optional **carryover** of recent activity into chat prompts, off by default.
 - Optional pictures through the existing image generation, and an optional catch-up refresh on open.
+- Drafts survive reloads and browser restarts on the same device. Separate tabs keep separate versions when their drafts disagree.
+- The optional server plugin supports editing from several tabs or devices. Independent edits merge; conflicting edits stay in recovery rather than replacing someone else's work. Without it, use one tab/device at a time.
 
 ## Using it
 
@@ -54,9 +56,15 @@ The idea comes from the Noodle in [Marinara Engine](https://github.com/Pasta-Dev
 
 **Profiles.** Click any name.
 
+**Saving.** The shared status line shows saving, saved or an error. **Retry save** retries an ordinary failure. If devices made incompatible changes, **Export recovery** keeps a downloadable copy before you choose **Discard pending changes** to use the shared version. Recovery files contain your private timeline and drafts; keep them private. They're a readable JSON backup, not a one-click import.
+
+**Drafts.** Unsent writing stays in this browser, under the signed-in account, timeline and persona. It doesn't sync to your other devices. Completed image attachments and polls survive too, but an upload still in progress can't resume after restart. Clearing browser site data removes local drafts and recovery copies. Private browsing may remove them when its last window closes.
+
+**Storage mode.** With just the extension installed, history and settings save through the host's file service. The status area reminds you to use one tab/device at a time. If the optional server plugin is available, Hopper uses its shared storage instead. Both modes keep drafts and failed saves in browser recovery.
+
 ## What Refresh does
 
-It picks a few invited characters (and a couple of known strangers), writes missing profiles, and sends one batch request by default. With **One activity per request** on, it requests posts first, then sends separate small requests for replies, reposts, likes and poll votes; configured requests run together and each item appears as it lands. Tapping a trending topic runs the same refresh with every new post about that topic. The reply is treated as untrusted:
+It picks a few invited characters (and a couple of known strangers), writes missing profiles, and sends one batch request by default. With **One activity per request** on, it requests posts first, then sends separate small requests for replies, reposts, likes and poll votes. A selected connection profile can run those requests together. The current-connection fallback runs them one at a time, because overlapping calls can change the host's chat reply budget. Each item appears after saving. Tapping a trending topic runs the same refresh with every new post about that topic. The reply is treated as untrusted:
 
 - anything written as the persona is dropped
 - invented accounts are dropped, except up to two new strangers per refresh
@@ -64,6 +72,8 @@ It picks a few invited characters (and a couple of known strangers), writes miss
 - votes must name a real option on a real poll
 
 A note says how many items were dropped; details go to the console. A failed picture posts the text alone.
+
+**Stop** keeps activity already saved and rejects late unsaved results. Quick Image Gen doesn't support request-specific cancellation, so its current image may finish in the background and be discarded; Hopper says when that's happening.
 
 ## Settings
 
@@ -73,9 +83,9 @@ All under **Settings** inside Hopper. The drawer in the Extensions panel only ho
 - **Timeline identity** - name, freeform type (what sort of social setting this is), persona and Scenario Notes.
 - **Persona profile** - a timeline-only name, handle, bio and location. **Write it with the model** drafts them from the persona description. Characters get theirs on their first refresh; **New profile** on a character's page asks for a fresh handle, name and bio (the old handle is ruled out), and **New profiles for everyone** under Who posts does every invited character in one request.
 - **Connection** - which connection profile writes the posts; unset, the current one. A cheap model is fine. A refresh does not apply the profile's preset (its stop strings and post-processing would cut a JSON reply in half), but the preset's reasoning settings - effort, verbosity, and the custom-reasoning parameters - are carried across. On a **custom** endpoint the effort only reaches the provider when the preset's custom reasoning *parameter name* and *format* are both filled in; that is a SillyBunny rule, not a Hopper one. **Reply budget** caps one reply (32K tokens by default: thinking models spend part of it on reasoning, and a budget that runs out mid-JSON is a malformed reply); lower it only if a provider refuses it.
-- **How much each refresh makes** - caps for posts, replies, reposts and likes (defaults 8, 12, 4 and 18).
+- **How much each refresh makes** - caps for posts, replies, reposts and likes (defaults 8, 12, 4 and 18). Likes and poll votes share the last allowance.
 - **How much history it reads** - how much of the timeline goes back to the model each refresh (defaults 24 hours, 30 posts, 4 replies per post). This is most of every request and it does not scale with what a refresh writes, so a long window makes a small refresh just as slow; raise it for longer memory, lower it for quicker, cheaper refreshes.
-- **One activity per request** - each small request asks for exactly one post, reply, repost, like or poll vote. Posts land first, then reactions. **Requests at once** (default 3) puts several requests in flight together; each carries the context again, so more at once is faster but pricier. Set it to 1 to run them sequentially.
+- **One activity per request** - each small request asks for exactly one post, reply, repost, like or poll vote. Posts land first, then reactions. **Requests at once** (default 3) applies to a selected connection profile; each request carries the context again. The current-connection fallback always runs sequentially.
 - **Pictures** - off by default. Needs Quick Image Gen 3.3 or newer (bundled in SillyBunny; Hopper asks it quietly for one picture per post) or, failing that, the Image Generation extension's `/imagine` set up.
 - **Voice** - the tone text, the only editable part of the prompt.
 - **The chat you have open** - off by default. With it on, the last few messages of the open chat go to the timeline's model, so the characters in that scene can post about their own day; only they may mention it.
@@ -86,14 +96,45 @@ All under **Settings** inside Hopper. The drawer in the Extensions panel only ho
 
 - **It cannot post while SillyBunny is closed.** Catch-up is the closest thing to a schedule.
 - **The default tone allows rude or explicit posts.** Rewrite it if that is not wanted.
-- **Each timeline is its own file** in the user files directory, not in `settings.json`.
-- **Existing installs keep their feed.** The original timeline becomes a session named **Timeline**.
-- **Reset** clears posts and reactions, not profiles, follows or settings. **Delete this timeline** removes the whole timeline, feed file included; other timelines and character profiles stay, and a fresh empty timeline opens if it was the last one.
+- **History and Hopper settings save together.** Extension-only mode uses the host file `hopper-store.json`; server mode uses a private store outside uploaded files and `settings.json`. Each timeline has a 20 MiB limit; the complete store has a 128 MiB limit. The host may impose a lower upload limit in extension-only mode.
+- **Existing installs keep their feed.** Both modes import legacy timelines without changing the original files. Installing the optional server plugin imports the extension store at its existing revision. Corrupt, missing configured files or newer-format history block migration rather than becoming an empty writable timeline.
+- **Reset** clears posts and reactions, not profiles, follows or settings. **Delete this timeline** removes that timeline from the store; other timelines and character profiles stay. Original migration files and server backups aren't erased by these controls.
+- **Extension-only saves aren't protected against competing devices.** The host upload service replaces a whole file without checking which device last edited it. I recommend the optional plugin if you use Hopper in more than one place at once.
+- **Browser recovery needs site storage.** Modern browsers also use Web Locks to avoid replaying another live tab's edits. If ownership can't be checked, Hopper keeps the copies for export and asks you to resolve recovery explicitly.
 - Not in this version: GIFs and stickers, profile banners, nested thread trees, lorebook context, and showing generated pictures back to the model.
 
 ## Install
 
-Use SillyBunny's extension installer with `https://github.com/platberlitz/SillyBunny-Hopper`, or clone it into `data/<user>/extensions/`.
+**The browser extension works on its own.** The server plugin is optional; install it for concurrent editing across tabs or devices.
+
+1. Back up your host data, finish any saves, and close old Hopper tabs before upgrading. Don't leave an older extension running during migration.
+2. Use SillyBunny's extension installer with `https://github.com/platberlitz/SillyBunny-Hopper`, or clone it into `data/<user>/extensions/`.
+3. Reload SillyBunny and open Hopper. Without the server plugin, keep one tab/device active at a time. No server configuration change is needed.
+
+Extension-only history is stored at `data/<user>/user/files/hopper-store.json`. Include it in host backups and don't delete it as an unused upload. The host's file-cleanup tools may not recognise it as referenced data. Browser recovery is separate and isn't a substitute for backing up saved history.
+
+### Optional server plugin
+
+Finish saving and close Hopper on every device before installing it. Install the same revision of this repository under the host's `plugins/SillyBunny-Hopper/` directory. Its package entry selects `server/index.js`; it needs no extra dependencies.
+
+Run this from the host directory for a separate server copy:
+
+```sh
+git clone https://github.com/platberlitz/SillyBunny-Hopper plugins/SillyBunny-Hopper
+```
+
+Host configuration:
+
+```yaml
+enableServerPlugins: true
+enableServerPluginsAutoUpdate: false
+```
+
+Restart the host, then reload your browser tabs. I recommend updating the two copies together rather than letting the server copy update itself. If you're using an unpublished local checkout, point the plugin installation at that checkout instead of cloning the published revision.
+
+The first server save imports existing history into `data/<user>/hopper/store.json` and keeps the imported baseline in `store.previous.json`. Later replacements keep the exact previous bytes there. Back up that directory as part of the host data. A server crash can leave `store.lock`; stop the host and confirm no other process uses that data before removing the lock. Never remove it while a writer may still be running.
+
+**After moving to server storage, disabling the plugin doesn't switch back automatically.** A marker in `data/<user>/user/files/hopper-server-storage.json` prevents an older extension copy from replacing your latest history. Restore the plugin if it becomes unavailable; don't delete the marker to force a downgrade. Authentication errors, broken responses and server failures also stop saving rather than selecting another store. If the plugin becomes available while an extension-only tab is open, reload that tab before continuing; pending changes remain in recovery.
 
 ## Development
 
@@ -102,7 +143,9 @@ npm test        # lint + unit tests, no dependencies
 npm run lint    # JS/JSON syntax, formatting, manifest/package agreement
 ```
 
-Needs Node 20.11 or newer. `src/core.js` is pure and holds the tests; `src/api.js` is host I/O; `index.js` wires the lifecycle; `src/ui.js` is the only file that touches the DOM.
+Needs Node 20.11 or newer. `src/core.js` holds pure timeline logic; `src/api.js` handles host calls; `src/storage-client.js` and `src/recovery.js` handle saves and browser recovery. `src/storage-transport.js` selects extension or server storage. `server/index.js` provides authenticated revision-checked storage; `src/storage-format.js` shares validation and migration, and `src/storage.js` holds feed repair and merge rules. `index.js` wires the lifecycle; `src/ui.js` builds the interface.
+
+The opt-in [browser harness](test/browser/README.md) uses synthetic accounts and fake providers. It exercises the actual interface in Chromium without contacting a model or touching host data. Its approximate host layout isn't proof that every host theme or mobile browser works.
 
 ## License
 

@@ -27,11 +27,18 @@ import {
     generatePostImage,
     uploadImage,
     clearStrangers,
+    initializeStorage,
+    discardRecoveryAndReload,
+    getSaveStatus,
+    getStorageMode,
+    syncFeed,
 } from '../src/api.js';
 import { SETTINGS_KEY } from '../src/core.js';
+import { memoryIndexedDB, memoryDrafts, storeFixture, storeServer } from './storage-fixtures.js';
 
 let current;
 let fetchCalls;
+let server;
 globalThis.SillyTavern = { getContext: () => current };
 
 function makeContext(overrides = {}) {
@@ -94,26 +101,45 @@ function fakeFetch(handler) {
     };
 }
 
-test.beforeEach(() => {
+test.beforeEach(async () => {
     current = makeContext();
     fetchCalls = [];
-    fakeFetch(() => ({ ok: true, status: 200, json: async () => ({ path: '/user/files/twitterlike-feed.json' }) }));
+    globalThis.indexedDB = memoryIndexedDB();
+    globalThis.localStorage = memoryDrafts();
+    server = storeServer(storeFixture(current.extensionSettings[SETTINGS_KEY]));
+    fakeFetch(storeFetch);
+    await initializeStorage();
+    fetchCalls.length = 0;
+});
+
+function storeFetch(_url, init) {
+    return server.request(init.method, init.body ? JSON.parse(init.body) : undefined).then(value => ({
+        ok: !value.conflict, status: value.conflict ? 409 : 200, json: async () => value,
+    }));
+}
+
+test.afterEach(async () => {
+    fakeFetch(storeFetch);
+    await discardRecoveryAndReload().catch(() => {});
 });
 
 // --- settings -------------------------------------------------------------
 
-test('getSettings normalises in place so a hand-edited blob self-heals', () => {
+test('getSettings uses the authoritative store rather than a stale host blob', () => {
     current.extensionSettings[SETTINGS_KEY] = { quotas: { posts: 9999 } };
     const settings = getSettings();
-    assert.equal(settings.quotas.posts, 100);
-    assert.equal(current.extensionSettings[SETTINGS_KEY].quotas.posts, 100);
+    assert.notEqual(settings.quotas.posts, 9999);
+    assert.equal(current.extensionSettings[SETTINGS_KEY].quotas.posts, 9999);
 });
 
-test('updateSettings merges and asks the host to save', () => {
+test('updateSettings merges and queues an atomic plugin save, never a host settings save', async () => {
     updateSettings({ ambient: true });
     assert.equal(getSettings().ambient, true);
     assert.deepEqual(getSettings().invited, ['ada.png', 'bo.png']);
-    assert.ok(current.calls.some(call => call[0] === 'saveSettingsDebounced'));
+    assert.equal(getSaveStatus().state, 'saving');
+    await flushFeed();
+    assert.equal(server.value.settings.ambient, true);
+    assert.ok(!current.calls.some(call => call[0] === 'saveSettingsDebounced'));
 });
 
 // --- characters -----------------------------------------------------------
@@ -217,60 +243,46 @@ test('pictures come from Quick Image Gen when its /qig advertises quiet=true, el
     delete current.SlashCommandParser;
 });
 
-test('the feed is written to the files endpoint, never into settings', async () => {
-    const feed = { version: 1, posts: [{ id: 'p1', body: 'hello' }], interactions: [] };
+test('the feed and metadata are written atomically to the plugin, never host settings', async () => {
+    const feed = { version: 1, posts: [{ id: 'p1', authorKey: 'a', body: 'hello' }], interactions: [] };
     await writeFeed(feed);
-
-    const [url, init] = fetchCalls[0];
-    assert.equal(url, '/api/files/upload');
+    const [url, init] = fetchCalls.filter(([, init]) => init.method === 'POST').at(-1);
+    assert.equal(url, '/api/plugins/hopper/store');
     const body = JSON.parse(init.body);
-    assert.equal(body.name, 'twitterlike-feed.json');
-    assert.match(Buffer.from(body.data, 'base64').toString('utf8'), /hello/);
-
+    assert.equal(body.format, 1);
+    assert.equal(body.feeds.legacy.posts[0].body, 'hello');
+    assert.ok(body.settings.sessions.legacy);
     const stored = JSON.stringify(current.extensionSettings[SETTINGS_KEY]);
     assert.doesNotMatch(stored, /hello/);
-    assert.deepEqual(getSettings().shards, ['/user/files/twitterlike-feed.json']);
+    assert.ok(!fetchCalls.some(([url]) => url.startsWith('/api/files/')));
 });
 
-test('each new timeline writes to its own feed file', async () => {
+test('each timeline keeps an independent feed in the same atomic store', async () => {
     const legacy = ensureActiveSession();
     const second = createSession({ name: 'Close friends', personaId: 'me.png', invited: ['ada.png'] });
-    fakeFetch((_url, init) => {
-        const { name } = JSON.parse(init.body);
-        return { ok: true, status: 200, json: async () => ({ path: `/user/files/${name}` }) };
-    });
     await writeFeed({ posts: [], interactions: [] }, legacy.id);
     await writeFeed({ posts: [], interactions: [] }, second.id);
-    const names = fetchCalls.map(([, init]) => JSON.parse(init.body).name);
-    assert.equal(names[0], 'twitterlike-feed.json');
-    assert.match(names[1], /^twitterlike-feed-u1\.json$/);
-    assert.notEqual(getSession(legacy.id).feedPath, getSession(second.id).feedPath);
+    assert.deepEqual(Object.keys(server.value.feeds), [legacy.id, second.id]);
+    assert.notEqual(server.value.feeds[legacy.id], server.value.feeds[second.id]);
 });
 
-test('deleteSession removes the feed file, the session and any pointer at it', async () => {
+test('deleteSession removes feed and metadata atomically without deleting legacy files', async () => {
     const legacy = ensureActiveSession();
     const second = createSession({ name: 'Close friends', personaId: 'me.png', invited: ['ada.png'] });
-    fakeFetch((url, init) => {
-        if (url === '/api/files/upload') {
-            const { name } = JSON.parse(init.body);
-            return { ok: true, status: 200, json: async () => ({ path: `/user/files/${name}` }) };
-        }
-        return { ok: true, status: 200, json: async () => ({}) };
-    });
     await writeFeed({ posts: [], interactions: [] }, second.id);
     assert.equal(getSettings().activeSessionId, second.id);
     await deleteSession(second.id);
-    const deletion = fetchCalls.find(([url]) => url === '/api/files/delete');
-    assert.equal(JSON.parse(deletion[1].body).path, '/user/files/twitterlike-feed-u1.json');
+    assert.equal(server.value.feeds[second.id], undefined);
+    assert.equal(server.value.settings.sessions[second.id], undefined);
+    assert.ok(!fetchCalls.some(([url]) => url === '/api/files/delete'));
     assert.equal(getSession(second.id), null);
     assert.notEqual(getSettings().activeSessionId, second.id);
     assert.ok(!Object.values(getSettings().activeSessionByPersona).includes(second.id));
     assert.ok(getSession(legacy.id), 'other timelines stay');
     // A timeline that was never saved has no file to delete.
     const third = createSession({ name: 'Empty', personaId: 'me.png' });
-    const before = fetchCalls.length;
     await deleteSession(third.id);
-    assert.equal(fetchCalls.length, before);
+    assert.equal(server.value.feeds[third.id], undefined);
     assert.equal(getSession(third.id), null);
     await assert.rejects(() => deleteSession('nope'), /no longer exists/);
 });
@@ -280,7 +292,7 @@ test('deleteSession removes local state without deleting an untrusted path', asy
     updateSession(session.id, { feedPath: '/user/files/unrelated.json' });
     await deleteSession(session.id);
     assert.equal(getSession(session.id), null);
-    assert.equal(fetchCalls.length, 0);
+    assert.ok(!fetchCalls.some(([url]) => url.startsWith('/api/files/')));
 });
 
 test('deleting the final v2 timeline leaves no resurrected legacy state', async () => {
@@ -302,13 +314,13 @@ test('different timeline sessions derive different character casts', async () =>
 
 test('writeFeed reports a failed save instead of pretending it worked', async () => {
     fakeFetch(() => ({ ok: false, status: 500, json: async () => ({}) }));
-    await assert.rejects(() => writeFeed({ posts: [], interactions: [] }), /Could not save the feed \(500\)/);
-    await flushFeed();
-    assert.equal(fetchCalls.length, 1, 'a failed transactional write must not silently retry later');
+    await assert.rejects(() => writeFeed({ posts: [], interactions: [] }), /Could not save or read Hopper storage \(500\)/);
+    assert.equal(getSaveStatus().state, 'error');
+    assert.ok(!fetchCalls.some(([, init]) => init.method === 'POST'));
 });
 
 function decodeUpload(init) {
-    return Buffer.from(JSON.parse(init.body).data, 'base64').toString('utf8');
+    return JSON.stringify(JSON.parse(init.body).feeds);
 }
 
 test('overlapping saves are serialised so an older upload cannot win', async () => {
@@ -317,16 +329,17 @@ test('overlapping saves are serialised so an older upload cannot win', async () 
     const gate = new Promise(resolve => { release = resolve; });
     const uploads = [];
     fakeFetch(async (url, init) => {
+        if (init.method !== 'POST') return storeFetch(url, init);
         started += 1;
         uploads.push(decodeUpload(init));
         if (started === 1) {
             await gate;
         }
-        return { ok: true, status: 200, json: async () => ({ path: '/user/files/twitterlike-feed.json' }) };
+        return storeFetch(url, init);
     });
 
-    const oldFeed = { version: 1, posts: [{ id: 'p1', body: 'older' }], interactions: [] };
-    const newFeed = { version: 1, posts: [{ id: 'p2', body: 'newer' }], interactions: [] };
+    const oldFeed = { version: 1, posts: [{ id: 'p1', authorKey: 'a', body: 'older' }], interactions: [] };
+    const newFeed = { version: 1, posts: [{ id: 'p2', authorKey: 'a', body: 'newer' }], interactions: [] };
     saveFeedDebounced(oldFeed, 0);
     await new Promise(resolve => setTimeout(resolve, 5));
     saveFeedDebounced(newFeed, 0);
@@ -347,18 +360,19 @@ test('a failed pending edit is made durable before a newer direct save', async (
     const gate = new Promise(resolve => { release = resolve; });
     const uploads = [];
     fakeFetch(async (_url, init) => {
+        if (init.method !== 'POST') return storeFetch(_url, init);
         started += 1;
         uploads.push(decodeUpload(init));
         if (started === 1) {
             await gate;
             return { ok: false, status: 500, json: async () => ({}) };
         }
-        return { ok: true, status: 200, json: async () => ({ path: '/user/files/twitterlike-feed.json' }) };
+        return storeFetch(_url, init);
     });
 
-    saveFeedDebounced({ posts: [{ id: 'p1', body: 'stale' }], interactions: [] }, 0);
+    saveFeedDebounced({ posts: [{ id: 'p1', authorKey: 'a', body: 'stale' }], interactions: [] }, 0);
     await new Promise(resolve => setTimeout(resolve, 5));
-    const latest = writeFeed({ posts: [{ id: 'p2', body: 'latest' }], interactions: [] });
+    const latest = writeFeed({ posts: [{ id: 'p2', authorKey: 'a', body: 'latest' }], interactions: [] });
     release();
     await latest;
     await flushFeed();
@@ -374,39 +388,39 @@ test('concurrent direct saves each wait for their own upload', async () => {
     const gate = new Promise(resolve => { release = resolve; });
     const uploads = [];
     fakeFetch(async (_url, init) => {
+        if (init.method !== 'POST') return storeFetch(_url, init);
         uploads.push(decodeUpload(init));
         if (uploads.length === 1) {
             await gate;
         }
-        return { ok: true, status: 200, json: async () => ({ path: `/user/files/twitterlike-feed-save-${uploads.length}.json` }) };
+        return storeFetch(_url, init);
     });
 
-    const first = writeFeed({ posts: [{ id: 'p1', body: 'first' }], interactions: [] });
+    const first = writeFeed({ posts: [{ id: 'p1', authorKey: 'a', body: 'first' }], interactions: [] });
     await new Promise(resolve => setTimeout(resolve, 5));
-    const second = writeFeed({ posts: [{ id: 'p2', body: 'second' }], interactions: [] });
+    const second = writeFeed({ posts: [{ id: 'p2', authorKey: 'a', body: 'second' }], interactions: [] });
     assert.equal(uploads.length, 1);
     release();
 
-    assert.equal(await first, '/user/files/twitterlike-feed-save-1.json');
-    assert.equal(await second, '/user/files/twitterlike-feed-save-2.json');
-    assert.equal(uploads.length, 2);
-    assert.match(uploads[0], /first/);
-    assert.match(uploads[1], /second/);
+    assert.ok((await first).posts.some(post => post.body === 'first'));
+    assert.ok((await second).posts.some(post => post.body === 'second'));
+    assert.match(uploads.at(-1), /second/);
 });
 
 test('an aborted transaction waiting in the save queue is never uploaded', async () => {
     let release;
     const gate = new Promise(resolve => { release = resolve; });
-    fakeFetch(async () => {
+    fakeFetch(async (url, init) => {
+        if (init.method !== 'POST') return storeFetch(url, init);
         await gate;
-        return { ok: true, status: 200, json: async () => ({ path: '/user/files/twitterlike-feed.json' }) };
+        return storeFetch(url, init);
     });
-    saveFeedDebounced({ posts: [{ id: 'p1', body: 'visible' }], interactions: [] }, 0);
+    saveFeedDebounced({ posts: [{ id: 'p1', authorKey: 'a', body: 'visible' }], interactions: [] }, 0);
     await new Promise(resolve => setTimeout(resolve, 5));
 
     const controller = new AbortController();
     const transaction = writeFeed(
-        { posts: [{ id: 'p2', body: 'cancelled' }], interactions: [] },
+        { posts: [{ id: 'p2', authorKey: 'a', body: 'cancelled' }], interactions: [] },
         ensureActiveSession().id,
         { signal: controller.signal },
     );
@@ -414,22 +428,22 @@ test('an aborted transaction waiting in the save queue is never uploaded', async
     release();
 
     await assert.rejects(() => transaction, error => error?.name === 'AbortError');
-    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls.filter(([, init]) => init.method === 'POST').length, 1);
 });
 
 test('a failed debounced save is retried by flushFeed instead of being lost', async () => {
     let failing = true;
-    fakeFetch(() => (failing
+    fakeFetch((url, init) => (failing
         ? { ok: false, status: 500, json: async () => ({}) }
-        : { ok: true, status: 200, json: async () => ({ path: '/user/files/twitterlike-feed.json' }) }));
+        : storeFetch(url, init)));
 
-    saveFeedDebounced({ version: 1, posts: [{ id: 'p1', body: 'precious' }], interactions: [] }, 0);
+    saveFeedDebounced({ version: 1, posts: [{ id: 'p1', authorKey: 'a', body: 'precious' }], interactions: [] }, 0);
     await new Promise(resolve => setTimeout(resolve, 5));
     await assert.rejects(() => flushFeed());
 
     failing = false;
     await flushFeed();
-    const saved = fetchCalls.filter(([url]) => url === '/api/files/upload').at(-1);
+    const saved = fetchCalls.filter(([, init]) => init.method === 'POST').at(-1);
     assert.match(decodeUpload(saved[1]), /precious/);
 });
 
@@ -447,41 +461,68 @@ test('unsaved timelines receive independent empty feed arrays', async () => {
 });
 
 test('a corrupt feed file fails closed instead of becoming a writable empty feed', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
+    current.extensionSettings = {};
     // What a proxy or a signed-out session hands back instead of the file.
     fakeFetch(() => ({ ok: true, status: 200, text: async () => '<!DOCTYPE html><title>SillyBunny</title>' }));
-    await assert.rejects(() => loadFeed(), /is not a timeline - it starts with "<!DOCTYPE html>/);
+    await assert.rejects(() => loadFeed(), /instead of data/);
     assert.equal(fetchCalls.filter(([url]) => url === '/api/files/upload').length, 0);
 });
 
-test('a feed file left base64 encoded by the host is still read back', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
-    // Some hosts write the upload payload verbatim instead of decoding it.
-    const stored = { posts: [{ id: 'p1', authorKey: 'a', body: 'héllo ✨', createdAt: 1 }], interactions: [] };
-    const encoded = Buffer.from(JSON.stringify(stored), 'utf8').toString('base64');
-    fakeFetch(() => ({ ok: true, status: 200, text: async () => `${encoded}\n` }));
-    const feed = await loadFeed();
-    assert.equal(feed.posts[0].body, 'héllo ✨');
+test('an established server client refuses a missing plugin rather than falling back', async () => {
+    const feed = await loadFeed('legacy');
+    assert.equal(getStorageMode(), 'server');
+    fakeFetch(() => ({ ok: false, status: 404 }));
+    await assert.rejects(syncFeed(feed, 'legacy'), /server plugin is unavailable/);
+    await assert.rejects(writeFeed({ posts: [], interactions: [] }, 'legacy'), /server plugin is unavailable/);
+    assert.ok(fetchCalls.every(([url]) => url.startsWith('/api/plugins/hopper/store')));
+    assert.equal(getStorageMode(), 'server');
 });
 
-test('the decoded limit permits base64 whose encoding exceeds 20 MB', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
-    const encoded = Buffer.from(JSON.stringify({
-        version: 1,
-        posts: [],
-        interactions: [],
-        padding: 'x'.repeat(15 * 1024 * 1024),
-    })).toString('base64');
-    assert.ok(encoded.length > 20 * 1024 * 1024);
-    fakeFetch(() => ({ ok: true, status: 200, text: async () => encoded }));
-    assert.deepEqual(await loadFeed(), { version: 1, posts: [], interactions: [] });
-});
-
-test('an empty feed file starts over instead of locking the timeline shut', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
-    fakeFetch(() => ({ ok: true, status: 200, text: async () => '  \n' }));
-    assert.deepEqual(await loadFeed(), { version: 1, posts: [], interactions: [] });
-    assert.equal(fetchCalls.filter(([url]) => url === '/api/files/upload').length, 0);
+test('a fresh API context works without the plugin and reloads its authenticated standalone save', async () => {
+    const original = current;
+    let saved;
+    current = makeContext();
+    current.extensionSettings[SETTINGS_KEY] = { version: 3 };
+    fakeFetch((url, init) => {
+        assert.equal(init.credentials, 'same-origin');
+        assert.equal(init.cache, 'no-store');
+        assert.equal(init.redirect, 'error');
+        assert.deepEqual(init.headers, current.getRequestHeaders());
+        assert.ok(init.signal instanceof AbortSignal);
+        if (url.startsWith('/api/plugins/hopper/store')) return new Response(null, { status: 404 });
+        if (url === '/api/users/me') return Response.json({ handle: 'standalone-account' });
+        if (url === '/api/settings/get') {
+            assert.equal(init.method, 'POST');
+            assert.deepEqual(JSON.parse(init.body), {});
+            return Response.json({ settings: JSON.stringify({ extension_settings: { [SETTINGS_KEY]: { invited: ['ada.png'] } } }) });
+        }
+        if (url === '/api/files/upload') {
+            const { name, data } = JSON.parse(init.body);
+            assert.equal(name, 'hopper-store.json');
+            saved = Buffer.from(data, 'base64');
+            return Response.json({ path: '/user/files/hopper-store.json' });
+        }
+        if (url === '/user/files/hopper-store.json') return new Response(saved ?? null, { status: saved ? 200 : 404 });
+        if (['/user/files/hopper-server-storage.json', '/user/files/twitterlike-feed.json'].includes(url)) return new Response(null, { status: 404 });
+        assert.fail(`Unexpected standalone request: ${url}`);
+    });
+    try {
+        await initializeStorage();
+        assert.equal(getStorageMode(), 'extension');
+        const body = 'Caf\u00e9 \u96ea \ud83d\udc07';
+        await writeFeed({ posts: [{ id: 'standalone', authorKey: 'persona:me.png', body }], interactions: [] }, 'legacy');
+        assert.equal(getSaveStatus().state, 'saved');
+        assert.equal(JSON.parse(saved.toString('utf8')).feeds.legacy.posts[0].body, body);
+        assert.ok(!current.calls.some(call => call[0] === 'saveSettingsDebounced'));
+        current = makeContext();
+        fetchCalls.length = 0;
+        const reloaded = await loadFeed('legacy');
+        assert.equal(getStorageMode(), 'extension');
+        assert.equal(reloaded.posts[0].body, body);
+        assert.ok(!fetchCalls.some(([url]) => url === '/api/settings/get' || url === '/api/files/upload'));
+    } finally {
+        current = original;
+    }
 });
 
 test('an upload that answers with a web page says so instead of throwing a parser message', async () => {
@@ -489,28 +530,35 @@ test('an upload that answers with a web page says so instead of throwing a parse
     await assert.rejects(() => writeFeed({ posts: [], interactions: [] }), /still signed in/);
 });
 
-test('a successful overwrite without a returned path retains the trusted pointer', async () => {
-    const session = ensureActiveSession();
-    updateSession(session.id, { feedPath: '/user/files/twitterlike-feed-old.json' });
+test('a malformed store response rejects rather than claiming a save', async () => {
     fakeFetch(() => ({ ok: true, status: 200, json: async () => ({}) }));
-    assert.equal(await writeFeed({ posts: [], interactions: [] }), '/user/files/twitterlike-feed-old.json');
-    assert.equal(getSession(session.id).feedPath, '/user/files/twitterlike-feed-old.json');
+    await assert.rejects(() => writeFeed({ posts: [], interactions: [] }), /account/);
 });
 
-test('a first upload without a valid path rejects', async () => {
-    fakeFetch(() => ({ ok: true, status: 200, json: async () => ({}) }));
-    await assert.rejects(() => writeFeed({ posts: [], interactions: [] }), /valid Hopper timeline path/);
+test('an account-bearing server response still validates the whole store before API use', async () => {
+    for (const patch of [
+        { format: 2 }, { revision: -1 }, { feeds: {} },
+        { settings: { version: 3, sessions: {} } }, { settings: { sessions: [] } },
+    ]) {
+        current.extensionSettings = {};
+        fakeFetch(() => Response.json({ ...server.value, ...patch }));
+        await assert.rejects(loadFeed('legacy'), /invalid|newer|do not match/);
+    }
+    assert.ok(fetchCalls.every(([url, init]) => url === '/api/plugins/hopper/store' && init.method === 'GET'));
 });
 
-test('a committed first upload survives an immediate settings flush failure', async () => {
+test('plugin commits do not depend on host settings saves', async () => {
     current.saveSettings = async () => { throw new Error('settings disk full'); };
     const session = ensureActiveSession();
-    const path = await writeFeed({ posts: [], interactions: [] }, session.id);
-    assert.equal(path, '/user/files/twitterlike-feed.json');
-    assert.equal(getSession(session.id).feedPath, path);
+    await writeFeed({ posts: [], interactions: [] }, session.id);
+    assert.ok(server.value.settings.sessions[session.id]);
+    assert.ok(server.value.feeds[session.id]);
 });
 
 test('writeFeed refuses a feed that loadFeed could not read back', async () => {
+    ensureActiveSession();
+    await flushFeed();
+    fetchCalls.length = 0;
     const body = 'x'.repeat(20 * 1024 * 1024 + 1);
     await assert.rejects(
         () => writeFeed({ posts: [{ id: 'p1', body }], interactions: [] }),
@@ -535,18 +583,18 @@ test('image uploads use the declared raster type, verify its signature and requi
 });
 
 test('a failed feed read reports the status and never uploads', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
+    current.extensionSettings = {};
     fakeFetch(() => ({ ok: false, status: 500, json: async () => ({}) }));
-    await assert.rejects(() => loadFeed(), /HTTP 500/);
+    await assert.rejects(() => loadFeed(), /500/);
     assert.equal(fetchCalls.filter(([url]) => url === '/api/files/upload').length, 0);
 });
 
 test('malformed rows are dropped instead of crashing renders later', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
+    current.extensionSettings = {};
     fakeFetch(() => ({
         ok: true,
         status: 200,
-        json: async () => ({
+        json: async () => ({ ...server.value, feeds: { legacy: { version: 1,
             posts: [
                 null,
                 { id: 'p1', authorKey: 'persona:me.png', body: 'keep me', createdAt: 100 },
@@ -560,7 +608,7 @@ test('malformed rows are dropped instead of crashing renders later', async () =>
                 { id: 'i3', postId: 'p1', type: 'reply', actorKey: 'a', content: 'hi', createdAt: 2, actorSnapshot: { name: 'A' } },
                 { id: 'i3', postId: 'p1', type: 'reply', actorKey: 'b', content: 'dup', createdAt: 3 },
             ],
-        }),
+        } } }),
     }));
     const feed = await loadFeed();
     assert.deepEqual(feed.posts.map(post => post.id), ['p1', 'p3']);
@@ -572,12 +620,12 @@ test('malformed rows are dropped instead of crashing renders later', async () =>
 });
 
 test('stored feed fields and timestamps are bounded before rendering or prompting', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
-    fakeFetch(() => ({ ok: true, status: 200, json: async () => ({
+    current.extensionSettings = {};
+    fakeFetch(() => ({ ok: true, status: 200, json: async () => ({ ...server.value, feeds: { legacy: {
         version: 1,
         posts: [{ id: 'p1', authorKey: 'a', body: 'x'.repeat(10_000), createdAt: 1e300 }],
         interactions: [{ id: 'r1', postId: 'p1', type: 'reply', actorKey: 'b', content: 'y'.repeat(5_000), createdAt: -1e300 }],
-    }) }));
+    } } }) }));
     const feed = await loadFeed();
     assert.equal(feed.posts[0].body.length, 4000);
     assert.equal(feed.interactions[0].content.length, 2000);
@@ -586,24 +634,24 @@ test('stored feed fields and timestamps are bounded before rendering or promptin
 });
 
 test('a newer feed format is refused instead of silently downgraded', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
-    fakeFetch(() => ({ ok: true, status: 200, json: async () => ({ version: 2, posts: [], interactions: [] }) }));
-    await assert.rejects(() => loadFeed(), /newer timeline format/);
+    current.extensionSettings = {};
+    fakeFetch(() => ({ ok: true, status: 200, json: async () => ({ ...server.value, feeds: { legacy: { version: 2, posts: [], interactions: [] } } }) }));
+    await assert.rejects(() => loadFeed(), /newer/);
 });
 
-test('loadFeed busts the cache, because the file is overwritten in place', async () => {
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
+test('loadFeed initialises with a cache-disabled authenticated store request', async () => {
+    current.extensionSettings = {};
     fakeFetch(() => ({
         ok: true,
         status: 200,
-        json: async () => ({
+        json: async () => ({ ...server.value, feeds: { legacy: { version: 1,
             posts: [{ id: 'p1', authorKey: 'character:ada.png', body: 'hello', createdAt: 5, authorSnapshot: { name: 'Ada' } }],
             interactions: [],
-        }),
+        } } }),
     }));
     const feed = await loadFeed();
     assert.equal(feed.posts.length, 1);
-    assert.match(fetchCalls[0][0], /\?t=\d+/);
+    assert.equal(fetchCalls[0][0], '/api/plugins/hopper/store');
     assert.equal(fetchCalls[0][1].cache, 'no-store');
 });
 
@@ -616,8 +664,8 @@ test('a reply to a specific reply keeps its parent through save and load', async
             { id: 'r2', postId: 'p1', type: 'reply', actorKey: 'persona:me.png', content: 'answering Bo', createdAt: 3, parentInteractionId: 'r1' },
         ],
     };
-    updateSettings({ shards: ['/user/files/twitterlike-feed.json'] });
-    fakeFetch(() => ({ ok: true, status: 200, json: async () => stored }));
+    current.extensionSettings = {};
+    server.value.feeds.legacy = stored;
     const feed = await loadFeed();
     assert.equal(feed.interactions[1].parentInteractionId, 'r1');
     assert.equal(feed.interactions[1].postId, 'p1');
@@ -626,9 +674,8 @@ test('a reply to a specific reply keeps its parent through save and load', async
         id: 'r3', postId: 'p1', type: 'reply', actorKey: 'persona:me.png',
         content: 'thread continues', parentInteractionId: 'r2', pollOptionIndex: null, createdAt: 4,
     });
-    fakeFetch(() => ({ ok: true, status: 200, json: async () => ({ path: '/user/files/twitterlike-feed.json' }) }));
     await writeFeed(feed);
-    const saved = JSON.parse(decodeUpload(fetchCalls.find(([url]) => url === '/api/files/upload')[1]));
+    const saved = server.value.feeds.legacy;
     assert.equal(saved.interactions.find(item => item.id === 'r3').parentInteractionId, 'r2');
 });
 
@@ -661,6 +708,16 @@ function activityRequest(prompt) {
         kind: match[1] === 'Like or vote' ? 'like' : match[1].toLowerCase(),
         index: Number(match[2]),
         total: Number(match[3]),
+    };
+}
+
+function useParallelProfile() {
+    updateSettings({ profileId: 'parallel-test' });
+    current.ConnectionManagerRequestService = {
+        getSupportedProfiles: () => [{ id: 'parallel-test' }],
+        sendRequest: (_profileId, messages) => current.generateRaw({
+            prompt: messages.filter(message => message.role !== 'system').map(message => message.content).join('\n\n'),
+        }),
     };
 }
 
@@ -854,6 +911,7 @@ test('activity requests share poll and image budgets across every post', async (
 });
 
 test('several at once: tiny post and reaction requests overlap without mixing output shapes', async () => {
+    useParallelProfile();
     updateSettings({ incremental: true, concurrency: 3, quotas: { posts: 3, replies: 3, reposts: 2, likes: 3 }, profiles: { 'character:ada.png': { handle: 'ada' }, 'character:bo.png': { handle: 'bo' } } });
     updateSession(ensureActiveSession().id, { ambient: true });
     const feed = emptyFeed();
@@ -913,6 +971,7 @@ test('several at once: tiny post and reaction requests overlap without mixing ou
 });
 
 test('parallel item requests commit in landing order and revalidate duplicate reactions against current state', async () => {
+    useParallelProfile();
     updateSettings({
         incremental: true,
         concurrency: 3,
@@ -1159,9 +1218,10 @@ test('a refresh commits in memory once its upload is durable', async () => {
     const controller = new AbortController();
     current.nextResponse = GOOD_BATCH;
     updateSettings({ profiles: { 'character:ada.png': { handle: 'ada' }, 'character:bo.png': { handle: 'bo' } } });
-    fakeFetch(() => {
-        controller.abort();
-        return { ok: true, status: 200, json: async () => ({ path: '/user/files/twitterlike-feed.json' }) };
+    fakeFetch(async (url, init) => {
+        const response = await storeFetch(url, init);
+        if (init.method === 'POST' && JSON.parse(init.body).feeds.legacy.posts.length) controller.abort();
+        return response;
     });
     const feed = emptyFeed();
 
@@ -1175,8 +1235,11 @@ test('a like made while the commit uploads cannot erase the committed post', asy
     current.nextResponse = GOOD_BATCH;
     updateSettings({ profiles: { 'character:ada.png': { handle: 'ada' }, 'character:bo.png': { handle: 'bo' } } });
     const feed = emptyFeed();
+    feed.posts.push({ id: 'p0', authorKey: 'character:ada.png', body: 'existing', createdAt: 1 });
+    await writeFeed(feed);
     const uploads = [];
     fakeFetch((_url, init) => {
+        if (init.method !== 'POST') return storeFetch(_url, init);
         uploads.push(decodeUpload(init));
         if (uploads.length === 1) {
             // The user likes something while the refresh's candidate feed is still in flight:
@@ -1184,13 +1247,13 @@ test('a like made while the commit uploads cannot erase the committed post', asy
             feed.interactions.push({ id: 'like1', postId: 'p0', type: 'like', actorKey: 'persona:me.png' });
             saveFeedDebounced(feed, 0);
         }
-        return { ok: true, status: 200, json: async () => ({ path: '/user/files/twitterlike-feed.json' }) };
+        return storeFetch(_url, init);
     });
 
     await runRefresh({ feed });
     await flushFeed();
 
-    assert.equal(feed.posts.length, 1);
+    assert.equal(feed.posts.length, 2);
     assert.match(uploads.at(-1), /first post/, 'the last durable feed still has the committed post');
     assert.match(uploads.at(-1), /like1/, 'and the like made during the upload');
 });

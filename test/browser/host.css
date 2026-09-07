@@ -1,0 +1,37 @@
+/* ponytail: approximate host geometry and tokens, not a claim of host-theme parity. */
+:root {
+    color-scheme: dark;
+    --mainFontSize: 15px;
+    --color-text: #eceef1;
+    --color-surface: #191b20;
+    --color-surface-strong: #24272e;
+    --color-primary: #a4bbf8;
+    --color-danger: #ff9b9b;
+    --sb-shell-border: #454953;
+    --sb-muted-fg: #b5bac6;
+    --sb-shell-panel-padding-inline: 12px;
+    font: 15px/1.5 system-ui, sans-serif;
+    color: var(--color-text);
+    background: var(--color-surface);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; background: var(--color-surface-strong); border: 1px solid var(--sb-shell-border); border-radius: 8px; padding: 6px 10px; }
+button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+[hidden] { display: none !important; }
+#top-bar { height: 48px; display: flex; gap: 12px; align-items: center; padding: 4px 10px; }
+#sheld { position: fixed; top: 48px; bottom: 0; left: 0; width: 100%; display: flex; flex-direction: column; }
+#chat { flex: 1; padding: 24px; }
+#send_form { display: flex; padding: 12px; }
+#send_form textarea { flex: 1; min-width: 0; }
+#right-nav-panel { position: fixed; top: 48px; right: 0; width: min(620px, 100%); background: var(--color-surface-strong); z-index: 5; }
+.sb-character-shell-header { position: relative; min-height: 110px; padding: 16px 12px; }
+.sb-shell-title { margin-bottom: 12px; }
+.sb-character-shell-mode-toggle { display: inline-flex; gap: 4px; }
+.sb-character-shell-mode-button { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+#sb_character_shell_close { position: absolute; top: 12px; right: 12px; }
+#fixture-toasts { position: fixed; bottom: 12px; right: 12px; max-width: calc(100vw - 24px); z-index: 20; }
+.fixture-toast { padding: 10px; margin-top: 4px; border: 1px solid var(--sb-shell-border); background: var(--color-surface-strong); }
+/* Small neutral marks keep icon-only controls measurable without copying icon fonts. */
+.fa-solid::before { content: '+'; display: inline-block; width: 1em; text-align: center; }

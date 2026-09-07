@@ -83,7 +83,7 @@ export const DEFAULTS = Object.freeze({
 const ACTIVE_MODES = new Set(['range', 'exact', 'all']);
 
 function clampInt(value, min, max, fallback) {
-    const number = Number(value);
+    const number = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
     if (!Number.isFinite(number)) {
         return fallback;
     }
@@ -92,6 +92,14 @@ function clampInt(value, min, max, fallback) {
 
 function isPlainObject(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stringValue(value) {
+    return typeof value === 'string' ? value : '';
+}
+
+function hasTextFields(value, fields) {
+    return isPlainObject(value) && fields.every(key => value[key] == null || typeof value[key] === 'string');
 }
 
 function stringArray(value) {
@@ -115,9 +123,9 @@ export function normalizeStrangers(value) {
         if (!isPlainObject(item)) {
             continue;
         }
-        const id = String(item.id ?? '').trim().slice(0, 40);
-        const name = String(item.name ?? '').trim().slice(0, 60);
-        const handle = String(item.handle ?? '').trim().slice(0, 80);
+        const id = stringValue(item.id).trim().slice(0, 40);
+        const name = stringValue(item.name).trim().slice(0, 60);
+        const handle = stringValue(item.handle).trim().slice(0, 80);
         if (!id || !name || !handle || seen.has(id)) {
             continue;
         }
@@ -126,8 +134,8 @@ export function normalizeStrangers(value) {
             id,
             name,
             handle,
-            bio: String(item.bio ?? '').slice(0, 300),
-            location: String(item.location ?? '').slice(0, 80),
+            bio: stringValue(item.bio).slice(0, 300),
+            location: stringValue(item.location).slice(0, 80),
             createdAt: clampInt(item.createdAt, 0, Number.MAX_SAFE_INTEGER, 0),
         });
     }
@@ -135,22 +143,22 @@ export function normalizeStrangers(value) {
 }
 
 function normalizeFollows(value) {
-    const follows = {};
+    const follows = [];
     if (isPlainObject(value)) {
         for (const [key, targets] of Object.entries(value)) {
             const list = stringArray(targets);
             if (list.length) {
-                follows[key] = [...new Set(list)];
+                follows.push([key, [...new Set(list)]]);
             }
         }
     }
-    return follows;
+    return Object.fromEntries(follows);
 }
 
 export function normalizeSession(raw, id = '') {
     const source = isPlainObject(raw) ? raw : {};
     return {
-        id: String(id || source.id || '').slice(0, 120),
+        id: (stringValue(id) || stringValue(source.id)).slice(0, 120),
         name: (typeof source.name === 'string' ? source.name.trim().slice(0, 80) : '') || 'Timeline',
         type: (typeof source.type === 'string' ? source.type.trim().slice(0, 120) : '') || 'Open timeline',
         personaId: typeof source.personaId === 'string' ? source.personaId.slice(0, 500) : '',
@@ -176,7 +184,7 @@ export function normalizeTrends(value, { now = Date.now() } = {}) {
     const out = [];
     for (const item of Array.isArray(value) ? value : []) {
         const source = isPlainObject(item) ? item : { topic: item };
-        const topic = String(source.topic ?? '').replace(/\s+/g, ' ').trim().slice(0, 40);
+        const topic = stringValue(source.topic).replace(/\s+/g, ' ').trim().slice(0, 40);
         if (!topic) {
             continue;
         }
@@ -185,7 +193,7 @@ export function normalizeTrends(value, { now = Date.now() } = {}) {
             continue;
         }
         seen.add(key);
-        const count = Number(source.posts);
+        const count = typeof source.posts === 'number' || typeof source.posts === 'string' ? Number(source.posts) : NaN;
         out.push({
             topic,
             posts: Number.isFinite(count) && count >= 0 ? Math.round(count) : 0,
@@ -225,29 +233,30 @@ export function normalizeSettings(raw) {
     const min = clampInt(active.min, 1, 100, DEFAULTS.active.min);
     const max = clampInt(active.max, 1, 100, DEFAULTS.active.max);
 
-    const profiles = {};
+    const profiles = [];
     if (isPlainObject(source.profiles)) {
         for (const [key, value] of Object.entries(source.profiles)) {
             if (!isPlainObject(value)) {
                 continue;
             }
-            profiles[key] = normalizeProfile(value);
+            profiles.push([key, normalizeProfile(value)]);
         }
     }
 
     const follows = normalizeFollows(source.follows);
     const shards = stringArray(source.shards);
-    const sessions = {};
+    const sessionEntries = new Map();
     if (isPlainObject(source.sessions)) {
         for (const [id, value] of Object.entries(source.sessions)) {
             if (id && isPlainObject(value)) {
                 const session = normalizeSession(value, id);
-                if (session.id && !sessions[session.id]) {
-                    sessions[session.id] = session;
+                if (session.id && !sessionEntries.has(session.id)) {
+                    sessionEntries.set(session.id, session);
                 }
             }
         }
     }
+    const sessions = Object.fromEntries(sessionEntries);
     const explicitlyEmptySessions = source.version === 2
         && isPlainObject(source.sessions)
         && !Object.keys(source.sessions).length;
@@ -262,15 +271,15 @@ export function normalizeSettings(raw) {
             feedPath: shards[0] ?? '',
         }, 'legacy');
     }
-    const activeSessionByPersona = {};
+    const activeSessionByPersona = [];
     if (isPlainObject(source.activeSessionByPersona)) {
         for (const [personaId, sessionId] of Object.entries(source.activeSessionByPersona)) {
-            if (typeof sessionId === 'string' && sessions[sessionId]?.personaId === personaId) {
-                activeSessionByPersona[personaId] = sessionId;
+            if (typeof sessionId === 'string' && Object.hasOwn(sessions, sessionId) && sessions[sessionId].personaId === personaId) {
+                activeSessionByPersona.push([personaId, sessionId]);
             }
         }
     }
-    const activeSessionId = typeof source.activeSessionId === 'string' && sessions[source.activeSessionId]
+    const activeSessionId = typeof source.activeSessionId === 'string' && Object.hasOwn(sessions, source.activeSessionId)
         ? source.activeSessionId
         : '';
 
@@ -315,12 +324,12 @@ export function normalizeSettings(raw) {
         catchUpHours: clampInt(source.catchUpHours, 0, 720, DEFAULTS.catchUpHours),
         maxTokens: clampInt(source.maxTokens, 256, 1000000, DEFAULTS.maxTokens),
         lastRefreshAt: clampInt(source.lastRefreshAt, 0, Number.MAX_SAFE_INTEGER, 0),
-        profiles,
+        profiles: Object.fromEntries(profiles),
         follows,
         shards,
         sessions,
         activeSessionId,
-        activeSessionByPersona,
+        activeSessionByPersona: Object.fromEntries(activeSessionByPersona),
     };
 }
 
@@ -341,7 +350,7 @@ export function accountKey(kind, entityId) {
 }
 
 export function handleFromName(name, taken = new Set()) {
-    const base = String(name ?? '')
+    const base = stringValue(name)
         .toLowerCase()
         .normalize('NFKD')
         .replace(/[^a-z0-9_]+/g, '_')
@@ -665,7 +674,16 @@ export function formatTimeline(posts, interactions, accounts, { now = Date.now()
         // slice(-0) is slice(0), which would hand back every reply instead of none.
         const kept = (repliesByPost.get(post.id) ?? []).sort((a, b) => a.createdAt - b.createdAt);
         const replies = maxReplies > 0 ? kept.slice(-maxReplies) : [];
+        const byId = new Map(kept.map(reply => [reply.id, reply]));
+        const shown = new Set(replies.map(reply => reply.id));
         for (const reply of replies) {
+            const parent = byId.get(reply.parentInteractionId);
+            if (parent && !shown.has(parent.id)) {
+                // ponytail: only the immediate omitted parent is added, keeping context bounded.
+                const ancestor = parent.parentInteractionId ? ` parentInteractionId=${inertText(parent.parentInteractionId)}` : '';
+                lines.push(`  parent-context replyId=${inertText(parent.id)} ${label(parent.actorKey, parent.actorSnapshot)}${ancestor}: ${blockText(parent.content, '    ')}`);
+                shown.add(parent.id);
+            }
             if (reply.type === 'repost') {
                 const what = reply.parentInteractionId ? `reposted replyId=${inertText(reply.parentInteractionId)} with a comment` : 'reposted with a comment';
                 lines.push(`  replyId=${inertText(reply.id)} ${label(reply.actorKey, reply.actorSnapshot)} ${what}: ${blockText(reply.content, '    ')}`);
@@ -673,7 +691,8 @@ export function formatTimeline(posts, interactions, accounts, { now = Date.now()
             }
             const counts = countsByReply.get(reply.id);
             const tally = counts ? ` (likes=${counts.like} reposts=${counts.repost})` : '';
-            lines.push(`  replyId=${inertText(reply.id)} ${label(reply.actorKey, reply.actorSnapshot)}${tally}: ${blockText(reply.content, '    ')}`);
+            const target = reply.parentInteractionId ? ` parentInteractionId=${inertText(reply.parentInteractionId)}` : '';
+            lines.push(`  replyId=${inertText(reply.id)} ${label(reply.actorKey, reply.actorSnapshot)}${target}${tally}: ${blockText(reply.content, '    ')}`);
         }
         return lines.join('\n');
     };
@@ -834,7 +853,7 @@ export function buildContextMessage({ accounts, active, persona, session = null,
         `posts: at most ${settings.quotas.posts}`,
         `replies: at most ${settings.quotas.replies}`,
         `reposts: at most ${settings.quotas.reposts}`,
-        `likes: at most ${settings.quotas.likes}`,
+        `likes and poll votes combined: at most ${settings.quotas.likes}`,
         'follows: optional, and sparing. Only when an account would naturally follow another after this activity.',
         settings.polls
             ? `polls: at most ${pollLimit} in this whole refresh, and only when a question with fixed answers is genuinely what that account would post. Most refreshes have none: set poll to null on every other post.`
@@ -877,6 +896,14 @@ const OUTPUT_SHAPE = {
         topic: 'short hashtag or phrase, only when the Trending Topics section asks for them',
         posts: 1200,
     }],
+};
+
+const REFRESH_TEXT_FIELDS = {
+    posts: ['authorHandle', 'tempId', 'content', 'imagePrompt'],
+    interactions: ['type', 'actorHandle', 'targetTempId', 'targetPostId', 'parentInteractionId', 'content'],
+    follows: ['actorHandle', 'targetHandle'],
+    strangers: ['name', 'handle', 'bio', 'location'],
+    trends: ['topic'],
 };
 
 export function buildFormatMessage(turn = null) {
@@ -1014,21 +1041,24 @@ export function parseProfileResponse(raw, accounts, otherAccounts = [], avoid = 
     // profile ever written for "Seraphina" comes back as @seraphina2.
     const taken = new Set([
         ...otherAccounts.map(account => account.handle),
-        ...avoid.map(handle => String(handle ?? '').replace(/^@/, '').trim()),
+        ...avoid.map(handle => stringValue(handle).replace(/^@/, '').trim()),
     ].filter(Boolean));
     const out = {};
     for (const entry of Array.isArray(data.profiles) ? data.profiles : []) {
-        const account = byEntity.get(String(entry?.entityId ?? ''));
+        if (!hasTextFields(entry, ['entityId', 'name', 'handle', 'bio', 'location'])) {
+            continue;
+        }
+        const account = byEntity.get(entry.entityId);
         if (!account) {
             continue;
         }
         const handle = handleFromName(entry?.handle || entry?.name || account.name, taken);
         taken.add(handle);
         out[account.key] = {
-            name: String(entry?.name ?? account.name).slice(0, 60),
+            name: (entry.name ?? account.name).slice(0, 60),
             handle,
-            bio: String(entry?.bio ?? '').slice(0, 300),
-            location: String(entry?.location ?? '').slice(0, 80),
+            bio: stringValue(entry.bio).slice(0, 300),
+            location: stringValue(entry.location).slice(0, 80),
         };
     }
     return out;
@@ -1040,9 +1070,48 @@ export function parseProfileResponse(raw, accounts, otherAccounts = [], avoid = 
  * Models fence JSON, prefix it with prose, or trail a stray token. Pull the outermost
  * object out rather than trusting the whole string to be valid on its own.
  */
-/** Reasoning models sometimes leave their thinking in the reply; it is prose, not data. */
+/** Remove outside reasoning, never tags inside a JSON string (including repaired JSON). */
 function stripReasoning(text) {
-    return text.replace(/<(think|thinking|reasoning|reflection)>[\s\S]*?<\/\1>/gi, '').trim();
+    const reasoning = /<(think|thinking|reasoning|reflection)>[\s\S]*?<\/\1>/iy;
+    let out = '';
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i];
+        if (!inString && ch === '<') {
+            reasoning.lastIndex = i;
+            const match = reasoning.exec(text);
+            if (match) {
+                i += match[0].length - 1;
+                continue;
+            }
+        }
+        out += ch;
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"') {
+                inString = false;
+            }
+        } else if (ch === '{' || ch === '[') {
+            depth += 1;
+        } else if (ch === '}' || ch === ']') {
+            depth = Math.max(0, depth - 1);
+        } else if (ch === '"' && depth > 0) {
+            // An unfinished quote in surrounding prose must not hide the real JSON strings.
+            inString = true;
+        }
+    }
+    return out.trim();
+}
+
+/** Fences are data; fences inside an outside reasoning block are only examples. */
+function fencedJson(text) {
+    return [...text.matchAll(/<(think|thinking|reasoning|reflection)>[\s\S]*?<\/\1>|```(?:json)?\s*([\s\S]*?)(?:```|$)/gi)]
+        .filter(match => match[2] !== undefined).map(match => match[2].trim());
 }
 
 /**
@@ -1052,12 +1121,16 @@ function stripReasoning(text) {
  */
 function objectStarts(text) {
     const starts = [];
+    let fallback = -1;
     let depth = 0;
     let inString = false;
     let escaped = false;
     for (let i = 0; i < text.length && starts.length < 20; i += 1) {
         const ch = text[i];
         if (inString) {
+            if (ch === '{' && depth === 0 && fallback === -1) {
+                fallback = i;
+            }
             if (escaped) {
                 escaped = false;
             } else if (ch === '\\') {
@@ -1078,10 +1151,9 @@ function objectStarts(text) {
             depth = Math.max(0, depth - 1);
         }
     }
-    // An unbalanced quote in the prose would hide every start; the first brace is the old, blunt fallback.
-    const first = text.indexOf('{');
-    if (first !== -1 && !starts.includes(first)) {
-        starts.push(first);
+    // An unbalanced prose quote may hide the root; never fall back to a child of an array.
+    if (fallback !== -1) {
+        starts.push(fallback);
     }
     return starts;
 }
@@ -1125,34 +1197,31 @@ function completeObjects(text) {
 }
 
 export function parseJsonObject(raw) {
-    const original = String(raw ?? '').trim();
+    if (raw != null && typeof raw !== 'string') {
+        throw new Error('response was not JSON text');
+    }
+    const original = (raw ?? '').trim();
     if (!original) {
         throw new Error('empty response');
     }
-    try {
-        const parsed = JSON.parse(original);
-        if (isPlainObject(parsed)) {
-            return parsed;
-        }
-    } catch {
-        // Models often wrap an otherwise valid object; try the tolerated shapes below.
-    }
-    const text = stripReasoning(original);
-    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    const candidates = [];
-    if (fenced) {
-        candidates.push(fenced[1].trim());
-    }
-    candidates.push(text);
-    for (const candidate of candidates) {
+    for (const candidate of [original, ...fencedJson(original)]) {
         try {
             const parsed = JSON.parse(candidate);
             if (isPlainObject(parsed)) {
                 return parsed;
             }
         } catch {
-            // try the next shape
+            // Models often wrap an otherwise valid object; try the tolerated shapes below.
         }
+    }
+    const text = stripReasoning(original);
+    try {
+        const parsed = JSON.parse(text);
+        if (isPlainObject(parsed)) {
+            return parsed;
+        }
+    } catch {
+        // try complete objects in surrounding prose
     }
     const objects = completeObjects(text).flatMap((candidate) => {
         try {
@@ -1162,7 +1231,7 @@ export function parseJsonObject(raw) {
             return [];
         }
     });
-    const shaped = objects.find(object => ['posts', 'profiles', 'interactions', 'follows', 'trends']
+    const shaped = objects.find(object => ['posts', 'profiles', 'interactions', 'follows', 'strangers', 'trends']
         .some(key => Object.hasOwn(object, key)));
     if (shaped ?? objects[0]) {
         return shaped ?? objects[0];
@@ -1179,11 +1248,13 @@ export function parseJsonObject(raw) {
  * Returns null when nothing complete survives, so the caller can retry instead.
  */
 export function salvageTruncatedJson(raw) {
-    const text = stripReasoning(String(raw ?? ''));
-    for (const start of objectStarts(text)) {
-        const salvaged = salvageFrom(text, start);
-        if (salvaged) {
-            return salvaged;
+    const original = stringValue(raw);
+    for (const text of [...fencedJson(original), stripReasoning(original)]) {
+        for (const start of objectStarts(text)) {
+            const salvaged = salvageFrom(text, start);
+            if (salvaged) {
+                return salvaged;
+            }
         }
     }
     return null;
@@ -1260,6 +1331,21 @@ function parseJsonObjectOrSalvage(raw) {
 
 export function parseRefreshResponse(raw) {
     const { data, salvaged } = parseJsonObjectOrSalvage(raw);
+    const fields = Object.keys(OUTPUT_SHAPE);
+    if (!fields.some(key => Object.hasOwn(data, key))) {
+        throw new Error('response has no timeline arrays');
+    }
+    for (const key of fields) {
+        if (!Object.hasOwn(data, key)) {
+            continue;
+        }
+        if (!Array.isArray(data[key])) {
+            throw new Error(`response.${key} must be an array`);
+        }
+        if (data[key].some(item => !(key === 'trends' && typeof item === 'string') && !hasTextFields(item, REFRESH_TEXT_FIELDS[key]))) {
+            throw new Error(`response.${key} contains an invalid item`);
+        }
+    }
     return {
         posts: Array.isArray(data.posts) ? data.posts : [],
         interactions: Array.isArray(data.interactions) ? data.interactions : [],
@@ -1271,25 +1357,28 @@ export function parseRefreshResponse(raw) {
 }
 
 function normalizeText(value) {
-    return String(value ?? '').normalize('NFKC').trim().toLowerCase();
+    return stringValue(value).normalize('NFKC').trim().toLowerCase();
 }
 
 function cleanPoll(poll, enabled) {
-    if (!enabled || !isPlainObject(poll)) {
+    if (!enabled || !hasTextFields(poll, ['question'])) {
         return null;
     }
     // Truncate first, then dedupe: two options differing only past the limit would
     // otherwise pass as distinct and be stored identical.
     const options = (Array.isArray(poll.options) ? poll.options : [])
-        .map(option => String(typeof option === 'string' ? option : option?.text ?? '').trim().slice(0, 120))
-        .filter(Boolean);
-    const unique = [...new Set(options)].slice(0, 4);
+        .map(option => stringValue(typeof option === 'string' ? option : option?.text).trim().slice(0, 120));
+    const unique = [...new Set(options.filter(Boolean))].slice(0, 4);
     if (unique.length < 2) {
         return null;
     }
     return {
-        question: String(poll.question ?? '').trim().slice(0, 200),
-        options: unique.map((text, index) => ({ id: `option-${index}`, text })),
+        poll: {
+            question: stringValue(poll.question).trim().slice(0, 200),
+            options: unique.map((text, index) => ({ id: `option-${index}`, text })),
+        },
+        // Votes in this response still refer to the original, unfiltered option positions.
+        optionIndices: options.map(text => unique.indexOf(text)),
     };
 }
 
@@ -1347,25 +1436,25 @@ export function materializeRefresh(parsed, {
     // New strangers first: they become accounts for this batch, so their posts and replies resolve.
     const outStrangers = [];
     if (strangerLimit > 0) {
-        const taken = new Set(accounts.map(account => String(account.handle).toLowerCase()));
-        const usedIds = new Set(accounts.map(account => String(account.entityId)));
-        for (const draft of Array.isArray(parsed.strangers) ? parsed.strangers : []) {
+        const taken = new Set(accounts.map(account => account.handle.toLowerCase()));
+        for (const draft of Array.isArray(parsed?.strangers) ? parsed.strangers : []) {
             if (outStrangers.length >= strangerLimit) {
                 warnings.push('stranger: limit reached, extra strangers ignored');
                 break;
             }
-            const name = String(draft?.name ?? '').trim().slice(0, 60);
+            if (!hasTextFields(draft, REFRESH_TEXT_FIELDS.strangers)) {
+                warnings.push('stranger: invalid text fields, dropped');
+                continue;
+            }
+            const name = stringValue(draft.name).trim().slice(0, 60);
             if (!name) {
                 continue;
             }
-            const handle = handleFromName(String(draft?.handle ?? '').trim() || name, taken);
+            const handle = handleFromName(stringValue(draft.handle).trim() || name, taken);
             taken.add(handle);
-            let id = `stranger-${handle}`.slice(0, 40);
-            while (usedIds.has(id)) {
-                id = `${id}-${newId().slice(0, 4)}`.slice(0, 40);
-            }
-            usedIds.add(id);
-            const stranger = { id, name, handle, bio: String(draft?.bio ?? '').trim().slice(0, 300), location: String(draft?.location ?? '').trim().slice(0, 80), createdAt: now };
+            // A forgotten handle may return, but only the old record owns its old identity.
+            const id = newId();
+            const stranger = { id, name, handle, bio: stringValue(draft.bio).trim().slice(0, 300), location: stringValue(draft.location).trim().slice(0, 80), createdAt: now };
             const account = { key: accountKey(KIND_AMBIENT, id), kind: KIND_AMBIENT, entityId: id, name, handle, bio: stranger.bio, location: stranger.location, hasProfile: true, description: '', personality: '', scenario: '' };
             byHandle.set(handle.toLowerCase(), account);
             actorKeys?.add(account.key);
@@ -1374,28 +1463,28 @@ export function materializeRefresh(parsed, {
             }
             outStrangers.push(stranger);
         }
-    } else if (Array.isArray(parsed.strangers) && parsed.strangers.length) {
+    } else if (Array.isArray(parsed?.strangers) && parsed.strangers.length) {
         warnings.push(`stranger: ${parsed.strangers.length} ignored, strangers are off for this timeline`);
     }
     let strangerPosts = 0;
     const existingPostIds = new Set(existingPosts.map(post => post.id));
-    const existingReplyIds = new Set(existingInteractions.filter(isAnswerable).map(item => item.id));
     const postById = new Map(existingPosts.map(post => [post.id, post]));
     const replyById = new Map(existingInteractions.filter(isAnswerable).map(item => [item.id, item]));
     const pollByPostId = new Map(existingPosts.filter(post => post.poll).map(post => [post.id, post.poll]));
+    const pollOptionIndices = new Map();
 
-    const seenPairs = new Set(existingInteractions.map(item => `${item.postId}|${item.actorKey}|${item.type}|${item.parentInteractionId ?? ''}`));
+    const seenPairs = new Set(existingInteractions.map(item => JSON.stringify([item.postId, item.actorKey, item.type, item.parentInteractionId ?? null])));
     const seenText = new Set(existingPosts.map(post => `${post.authorKey}|${normalizeText(post.body)}`));
     for (const item of existingInteractions) {
-        if (item.type === 'reply') {
+        if (isAnswerable(item)) {
             seenText.add(`${item.actorKey}|${normalizeText(item.content)}`);
         }
     }
 
     const resolveActor = (handle, what) => {
-        const account = byHandle.get(String(handle ?? '').replace(/^@/, '').toLowerCase());
+        const account = byHandle.get(stringValue(handle).replace(/^@/, '').toLowerCase());
         if (!account) {
-            warnings.push(`${what}: unknown handle @${handle}`);
+            warnings.push(`${what}: unknown handle @${stringValue(handle)}`);
             return null;
         }
         if (account.kind === KIND_PERSONA) {
@@ -1415,10 +1504,14 @@ export function materializeRefresh(parsed, {
     let imageBudget = settings.images.enabled ? Math.max(0, imageLimit) : 0;
 
     let pollsLeft = Math.max(0, pollLimit);
-    for (const draft of parsed.posts) {
+    for (const draft of Array.isArray(parsed?.posts) ? parsed.posts : []) {
         if (outPosts.length >= settings.quotas.posts) {
             warnings.push('post quota reached, extra posts ignored');
             break;
+        }
+        if (!hasTextFields(draft, REFRESH_TEXT_FIELDS.posts)) {
+            warnings.push('post: invalid text fields, dropped');
+            continue;
         }
         const author = resolveActor(draft?.authorHandle, 'post');
         if (!author) {
@@ -1428,14 +1521,11 @@ export function materializeRefresh(parsed, {
             warnings.push(`post: dropped, @${author.handle} is not allowed to post this turn`);
             continue;
         }
-        if (author.kind === KIND_AMBIENT) {
-            if (strangerPosts >= strangerPostLimit) {
-                warnings.push(`post: strangers mostly comment, extra post by @${author.handle} dropped`);
-                continue;
-            }
-            strangerPosts += 1;
+        if (author.kind === KIND_AMBIENT && strangerPosts >= strangerPostLimit) {
+            warnings.push(`post: strangers mostly comment, extra post by @${author.handle} dropped`);
+            continue;
         }
-        const body = String(draft?.content ?? '').trim().slice(0, POST_MAX_CHARS);
+        const body = stringValue(draft.content).trim().slice(0, POST_MAX_CHARS);
         if (!body) {
             continue;
         }
@@ -1456,18 +1546,19 @@ export function materializeRefresh(parsed, {
             imageBudget -= 1;
         }
 
+        const cleanedPoll = cleanPoll(draft.poll, settings.polls && pollsLeft > 0);
         const post = {
             id: newId(),
             authorKey: author.key,
             body,
             createdAt: now,
             image: imagePrompt ? { url: '', prompt: imagePrompt } : null,
-            poll: cleanPoll(draft?.poll, settings.polls && pollsLeft > 0),
+            poll: cleanedPoll?.poll ?? null,
             authorSnapshot: snapshotOf(author),
         };
         postById.set(post.id, post);
         if (draft?.tempId) {
-            const tempKey = String(draft.tempId);
+            const tempKey = draft.tempId;
             // First post wins: a duplicate must not silently retarget interactions.
             if (tempIds.has(tempKey)) {
                 warnings.push(`post: duplicate tempId "${tempKey}", later posts cannot be targeted by it`);
@@ -1477,14 +1568,18 @@ export function materializeRefresh(parsed, {
         }
         if (post.poll) {
             pollByPostId.set(post.id, post.poll);
+            pollOptionIndices.set(post.id, cleanedPoll.optionIndices);
             pollsLeft -= 1;
         } else if (draft?.poll && settings.polls && pollsLeft <= 0) {
             warnings.push(`poll: dropped, ${pollLimit} per refresh is the cap`);
         }
         outPosts.push(post);
+        if (author.kind === KIND_AMBIENT) {
+            strangerPosts += 1;
+        }
     }
 
-    const counts = { reply: 0, repost: 0, like: 0, vote: 0 };
+    const counts = { reply: 0, repost: 0, like: 0 };
     const limits = {
         reply: settings.quotas.replies,
         repost: settings.quotas.reposts,
@@ -1493,13 +1588,18 @@ export function materializeRefresh(parsed, {
     };
     const outInteractions = [];
 
-    for (const draft of parsed.interactions) {
-        const type = String(draft?.type ?? '').toLowerCase();
+    for (const draft of Array.isArray(parsed?.interactions) ? parsed.interactions : []) {
+        if (!hasTextFields(draft, REFRESH_TEXT_FIELDS.interactions)) {
+            warnings.push('interaction: invalid text fields, dropped');
+            continue;
+        }
+        const type = stringValue(draft.type).toLowerCase();
         if (!Object.hasOwn(limits, type)) {
             warnings.push(`interaction: unknown type "${draft?.type}"`);
             continue;
         }
-        if (counts[type] >= limits[type]) {
+        const quotaType = type === 'vote' ? 'like' : type;
+        if (counts[quotaType] >= limits[type]) {
             continue;
         }
         const actor = resolveActor(draft?.actorHandle, 'interaction');
@@ -1507,12 +1607,15 @@ export function materializeRefresh(parsed, {
             continue;
         }
 
-        let postId = null;
-        if (draft?.targetTempId && tempIds.has(String(draft.targetTempId))) {
-            postId = tempIds.get(String(draft.targetTempId));
-        } else if (draft?.targetPostId && existingPostIds.has(String(draft.targetPostId))) {
-            postId = String(draft.targetPostId);
+        const hasTempId = draft.targetTempId != null;
+        const hasPostId = draft.targetPostId != null;
+        if (hasTempId === hasPostId) {
+            warnings.push('interaction: set exactly one targetTempId or targetPostId');
+            continue;
         }
+        const postId = hasTempId
+            ? tempIds.get(draft.targetTempId)
+            : existingPostIds.has(draft.targetPostId) ? draft.targetPostId : null;
         if (!postId) {
             warnings.push(`interaction: target not found for ${type} by @${actor.handle}`);
             continue;
@@ -1523,17 +1626,20 @@ export function materializeRefresh(parsed, {
         let parentInteractionId = null;
         let pollOptionIndex = null;
 
-        // A like or repost may sit on a comment instead of the post. The comment must be on
-        // this post and by someone else; a dangling pointer is dropped rather than quietly
-        // turning into a like on the post.
-        if ((type === 'like' || type === 'repost') && draft?.parentInteractionId) {
-            const parent = String(draft.parentInteractionId);
-            const parentReply = existingReplyIds.has(parent) ? replyById.get(parent) : null;
+        // An explicit comment target must resolve as written, never fall back to the post.
+        if (draft.parentInteractionId != null) {
+            if (type === 'vote') {
+                warnings.push('vote: must target the post, not a comment');
+                continue;
+            }
+            const parent = draft.parentInteractionId;
+            const parentReply = replyById.get(parent);
             if (!parentReply || parentReply.postId !== postId) {
                 warnings.push(`${type}: comment ${parent} not found on post ${postId}`);
                 continue;
             }
             if (parentReply.actorKey === actor.key) {
+                warnings.push(`${type}: cannot target your own comment`);
                 continue;
             }
             parentInteractionId = parent;
@@ -1541,13 +1647,13 @@ export function materializeRefresh(parsed, {
             continue;
         }
 
-        const pairKey = `${postId}|${actor.key}|${type}|${parentInteractionId ?? ''}`;
+        const pairKey = JSON.stringify([postId, actor.key, type, parentInteractionId]);
         if (type !== 'reply' && seenPairs.has(pairKey)) {
             continue;
         }
 
         if (type === 'reply') {
-            content = String(draft?.content ?? '').trim().slice(0, REPLY_MAX_CHARS);
+            content = stringValue(draft.content).trim().slice(0, REPLY_MAX_CHARS);
             if (!content) {
                 continue;
             }
@@ -1556,18 +1662,9 @@ export function materializeRefresh(parsed, {
                 continue;
             }
             seenText.add(textKey);
-            const parent = draft?.parentInteractionId ? String(draft.parentInteractionId) : '';
-            if (parent && existingReplyIds.has(parent)) {
-                const parentReply = replyById.get(parent);
-                // The parent must be a reply to THIS post; a cross-post parent would
-                // invent a conversation that never happened.
-                if (parentReply && parentReply.actorKey !== actor.key && parentReply.postId === postId) {
-                    parentInteractionId = parent;
-                }
-            }
         } else if (type === 'repost') {
             // A quote: the comment is optional, and a comment this account already used is dropped while the repost stays.
-            const comment = String(draft?.content ?? '').trim().slice(0, REPLY_MAX_CHARS);
+            const comment = stringValue(draft.content).trim().slice(0, REPLY_MAX_CHARS);
             const textKey = `${actor.key}|${normalizeText(comment)}`;
             if (comment && !seenText.has(textKey)) {
                 seenText.add(textKey);
@@ -1578,15 +1675,18 @@ export function materializeRefresh(parsed, {
             const index = draft?.pollOptionIndex;
             // Strict integer: Number(null)/Number('') are 0, which would vote for the
             // first option on malformed input.
-            if (!poll || !Number.isInteger(index) || index < 0 || index >= poll.options.length) {
+            const mappedIndex = Number.isInteger(index) && index >= 0
+                ? pollOptionIndices.has(postId) ? pollOptionIndices.get(postId)[index] : index
+                : -1;
+            if (!Array.isArray(poll?.options) || !Number.isInteger(mappedIndex) || mappedIndex < 0 || mappedIndex >= poll.options.length) {
                 warnings.push(`vote: invalid option for post ${postId}`);
                 continue;
             }
-            pollOptionIndex = index;
+            pollOptionIndex = mappedIndex;
         }
 
         seenPairs.add(pairKey);
-        counts[type] += 1;
+        counts[quotaType] += 1;
         outInteractions.push({
             id: newId(),
             postId,
@@ -1603,12 +1703,16 @@ export function materializeRefresh(parsed, {
     const followLimit = Math.max(12, accounts.length * 2);
     const outFollows = [];
     const seenFollowPairs = new Set();
-    for (const draft of parsed.follows) {
+    for (const draft of Array.isArray(parsed?.follows) ? parsed.follows : []) {
         if (outFollows.length >= followLimit) {
             break;
         }
+        if (!hasTextFields(draft, REFRESH_TEXT_FIELDS.follows)) {
+            warnings.push('follow: invalid text fields, dropped');
+            continue;
+        }
         const actor = resolveActor(draft?.actorHandle, 'follow');
-        const target = byHandle.get(String(draft?.targetHandle ?? '').replace(/^@/, '').toLowerCase());
+        const target = byHandle.get(stringValue(draft.targetHandle).replace(/^@/, '').toLowerCase());
         if (!actor || !target || actor.key === target.key) {
             continue;
         }
@@ -1622,7 +1726,7 @@ export function materializeRefresh(parsed, {
         outFollows.push({ actorKey: actor.key, targetKey: target.key });
     }
 
-    return { posts: outPosts, interactions: outInteractions, follows: outFollows, strangers: outStrangers, trends: allowTrends ? normalizeTrends(parsed.trends, { now }) : [], warnings };
+    return { posts: outPosts, interactions: outInteractions, follows: outFollows, strangers: outStrangers, trends: allowTrends ? normalizeTrends(parsed?.trends, { now }) : [], warnings };
 }
 
 // --- carryover ------------------------------------------------------------
@@ -1739,7 +1843,7 @@ export function insertMention(text, start, caret, handle) {
 /**
  * The persona's notifications in three groups: likes (likes, reposts and poll votes on their
  * posts), replies (to their posts, or to their comments elsewhere) and posts (posts that mention
- * them, or by accounts they follow). Newest first in each group.
+ * them, or by accounts they follow, including quotes and mentions in comments). Newest first.
  */
 export function buildNotifications({ posts = [], interactions = [], personaKey = '', personaHandle = '', following = [] } = {}) {
     const groups = { likes: [], replies: [], posts: [] };
@@ -1749,26 +1853,24 @@ export function buildNotifications({ posts = [], interactions = [], personaKey =
     const row = item => ({ id: item.id, postId: item.postId, interactionId: item.id, actorKey: item.actorKey, actorSnapshot: item.actorSnapshot ?? null, content: item.content ?? '', createdAt: item.createdAt });
     const myPostIds = new Set(posts.filter(post => post.authorKey === personaKey).map(post => post.id));
     const myReplyIds = new Set(interactions.filter(item => isAnswerable(item) && item.actorKey === personaKey).map(item => item.id));
+    const follows = new Set(following);
     for (const item of interactions) {
         if (item.actorKey === personaKey) {
             continue;
         }
         const onMine = myPostIds.has(item.postId);
         const toMyComment = Boolean(item.parentInteractionId) && myReplyIds.has(item.parentInteractionId);
-        if (item.type === 'reply') {
-            if (onMine || toMyComment) {
-                groups.replies.push({ kind: toMyComment && !onMine ? 'comment-reply' : 'reply', ...row(item) });
+        if (item.type === 'reply' && (onMine || toMyComment)) {
+            groups.replies.push({ kind: toMyComment && !onMine ? 'comment-reply' : 'reply', ...row(item) });
+        } else if (['like', 'repost', 'vote'].includes(item.type) && (item.parentInteractionId ? toMyComment : onMine)) {
+            groups.likes.push({ kind: item.parentInteractionId ? `comment-${item.type}` : item.type, ...row(item) });
+        } else if (isAnswerable(item)) {
+            const mentioned = mentionsHandle(item.content, personaHandle);
+            if (mentioned || (item.type === 'repost' && follows.has(item.actorKey))) {
+                groups.posts.push({ kind: mentioned ? 'mention' : 'post', ...row(item) });
             }
-        } else if (item.parentInteractionId) {
-            // A like or repost on a comment: only one on the persona's own comment is news, whoever owns the post.
-            if (toMyComment) {
-                groups.likes.push({ kind: `comment-${item.type}`, ...row(item) });
-            }
-        } else if (onMine) {
-            groups.likes.push({ kind: item.type, ...row(item) });
         }
     }
-    const follows = new Set(following);
     for (const post of posts) {
         if (post.authorKey === personaKey) {
             continue;
@@ -1883,24 +1985,130 @@ export function engagementScore({ like = 0, reply = 0, repost = 0, vote = 0 } = 
 }
 
 /**
- * Take a reply out of the conversation: its likes and reposts go with it, replies to it stay, unthreaded.
- * Returns what is needed to put it back exactly.
+ * Repair stored/candidate relationships, not model policy: human self-reactions, repeated
+ * replies and historical accounts stay. First rows win duplicate ids/reactions. Missing or
+ * cyclic parents detach replies and drop dependent reactions. Inputs are never mutated.
  */
-export function removeReply(interactions, replyId) {
-    const removed = interactions.filter(item => item.id === replyId
-        || ((item.type === 'like' || item.type === 'repost') && item.parentInteractionId === replyId));
-    const unthreaded = interactions
-        .filter(item => !removed.includes(item) && item.parentInteractionId === replyId)
-        .map(item => item.id);
-    const kept = interactions
-        .filter(item => !removed.includes(item))
-        .map(item => unthreaded.includes(item.id) ? { ...item, parentInteractionId: null } : item);
-    return { interactions: kept, removed, unthreaded };
+export function reconcileInteractions(posts, interactions) {
+    const postById = new Map((Array.isArray(posts) ? posts : [])
+        .filter(post => typeof post?.id === 'string' && post.id).map(post => [post.id, post]));
+    const byId = new Map();
+    const types = new Set(['reply', 'like', 'repost', 'vote']);
+    const reactions = new Set();
+    for (const item of Array.isArray(interactions) ? interactions : []) {
+        if (!isPlainObject(item) || typeof item.id !== 'string' || !item.id || byId.has(item.id)
+            || typeof item.actorKey !== 'string' || !item.actorKey || !postById.has(item.postId)
+            || !types.has(item.type) || (item.content != null && typeof item.content !== 'string')) {
+            continue;
+        }
+        if (item.type === 'vote') {
+            const options = postById.get(item.postId).poll?.options;
+            const index = item.pollOptionIndex;
+            if (item.parentInteractionId != null || !Array.isArray(options) || options.length < 2
+                || !Number.isInteger(index) || index < 0 || index >= options.length
+                || !stringValue(typeof options[index] === 'string' ? options[index] : options[index]?.text).trim()) {
+                continue;
+            }
+        }
+        if (item.type !== 'reply') {
+            const key = JSON.stringify([item.postId, item.actorKey, item.type, item.parentInteractionId ?? null]);
+            if (reactions.has(key)) {
+                continue;
+            }
+            reactions.add(key);
+        }
+        byId.set(item.id, item);
+    }
+
+    const resolved = new Map();
+    for (const item of byId.values()) {
+        const chain = [];
+        const pending = new Set();
+        let current = item;
+        while (current && !resolved.has(current.id) && !pending.has(current.id)) {
+            chain.push(current);
+            pending.add(current.id);
+            const parent = byId.get(current.parentInteractionId);
+            current = parent && isAnswerable(parent) && parent.postId === current.postId ? parent : null;
+        }
+        // Parents resolve before children. A cycle's closing edge has no resolved parent.
+        for (const child of chain.reverse()) {
+            let kept = child;
+            if (child.parentInteractionId != null) {
+                const parent = resolved.get(child.parentInteractionId);
+                if (!parent || !isAnswerable(parent) || parent.postId !== child.postId) {
+                    kept = child.type === 'reply' ? { ...child, parentInteractionId: null } : null;
+                }
+            }
+            resolved.set(child.id, kept);
+        }
+    }
+    return [...byId.keys()].map(id => resolved.get(id)).filter(Boolean);
 }
 
-/** Undo removeReply: the removed rows return and the unthreaded replies hang off the reply again. */
-export function restoreReply(interactions, replyId, { removed, unthreaded }) {
-    return interactions
-        .map(item => unthreaded.includes(item.id) ? { ...item, parentInteractionId: replyId } : item)
-        .concat(removed);
+/**
+ * Remove a comment and dependent reactions/quotes; ordinary replies survive unthreaded.
+ * `unthreaded` keeps the surviving ids; `parents` records each one's original parent for undo.
+ */
+export function removeReply(interactions, replyId) {
+    const reactionsByParent = new Map();
+    for (const item of interactions) {
+        if (item.type !== 'reply' && item.parentInteractionId != null) {
+            const children = reactionsByParent.get(item.parentInteractionId) ?? [];
+            children.push(item.id);
+            reactionsByParent.set(item.parentInteractionId, children);
+        }
+    }
+    const removedIds = new Set([replyId]);
+    for (const id of removedIds) {
+        for (const childId of reactionsByParent.get(id) ?? []) {
+            removedIds.add(childId);
+        }
+    }
+    const removed = [];
+    const kept = [];
+    const parents = new Map();
+    for (const item of interactions) {
+        if (removedIds.has(item.id)) {
+            removed.push(item);
+        } else if (removedIds.has(item.parentInteractionId)) {
+            parents.set(item.id, item.parentInteractionId);
+            kept.push({ ...item, parentInteractionId: null });
+        } else {
+            kept.push(item);
+        }
+    }
+    return { interactions: kept, removed, unthreaded: [...parents.keys()], parents: Object.fromEntries(parents) };
+}
+
+/**
+ * Undo once per id, without overwriting newer rows/parents. Pass posts to reconcile the result;
+ * without them, the caller must verify that the root post still exists.
+ */
+export function restoreReply(interactions, replyId, { removed, unthreaded, parents = {} }, posts = null) {
+    const byId = new Map();
+    for (const item of [...interactions, ...removed]) {
+        if (!byId.has(item.id)) {
+            byId.set(item.id, item);
+        }
+    }
+    for (const id of unthreaded) {
+        const item = byId.get(id);
+        const parentId = Object.hasOwn(parents, id) ? parents[id] : replyId;
+        const parent = byId.get(parentId);
+        if (!item || item.parentInteractionId != null || !isAnswerable(parent) || parent.postId !== item.postId) {
+            continue;
+        }
+        const seen = new Set([id]);
+        let ancestor = parent;
+        while (ancestor && !seen.has(ancestor.id)) {
+            seen.add(ancestor.id);
+            ancestor = byId.get(ancestor.parentInteractionId);
+        }
+        if (!ancestor) {
+            byId.set(id, { ...item, parentInteractionId: parentId });
+        }
+    }
+    const restored = [...byId.values()];
+    return posts === null ? restored : reconcileInteractions(posts, restored);
 }

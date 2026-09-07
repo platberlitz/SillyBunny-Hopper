@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Hopper synthetic browser harness</title>
+    <link rel="stylesheet" href="/test/browser/host.css">
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/test/browser/host.mjs"></script>
+</head>
+<body>
+    <header id="top-bar"><button id="sb-home-toggle">Host Home</button><span>Synthetic data only</span></header>
+    <div id="sheld">
+        <section id="chat">Fake host chat. No real account or services are connected.</section>
+        <form id="send_form"><textarea aria-label="Host message"></textarea><button type="button">Send</button></form>
+    </div>
+    <aside id="right-nav-panel" class="openDrawer">
+        <div class="sb-character-shell-header">
+            <div class="sb-shell-title">Characters</div>
+            <div id="sb_character_mode_toggle" class="sb-character-shell-mode-toggle" role="radiogroup" aria-label="Character mode">
+                <button class="sb-character-shell-mode-button" role="radio" aria-checked="true" data-sb-character-mode="roleplay">Roleplay</button>
+                <button class="sb-character-shell-mode-button" role="radio" aria-checked="false" data-sb-character-mode="conversation">Conversation</button>
+            </div>
+            <button id="sb_character_shell_close" aria-label="Close character panel">X</button>
+        </div>
+    </aside>
+    <div id="extensionsMenu" hidden></div>
+    <div id="extensions_settings2" hidden></div>
+    <div id="fixture-toasts" aria-live="polite"></div>
+</body>
+</html>

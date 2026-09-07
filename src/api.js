@@ -5,8 +5,6 @@ import {
     KIND_AMBIENT,
     KIND_CHARACTER,
     KIND_PERSONA,
-    POST_MAX_CHARS,
-    REPLY_MAX_CHARS,
     SETTINGS_KEY,
     buildCarryoverBlock,
     buildCorrectionMessage,
@@ -23,7 +21,10 @@ import {
     MAX_NEW_STRANGERS_PER_REFRESH,
     MAX_POLLS_PER_REFRESH,
     reasoningOverridesFrom,
+    reconcileInteractions,
 } from './core.js';
+import { createStorageClient } from './storage-client.js';
+import { createStorageTransport } from './storage-transport.js';
 
 // getContext() copies chatId / characterId / chatMetadata by value, so a cached reference
 // silently reads the wrong chat. Always resolve it fresh.
@@ -35,35 +36,83 @@ function ctx() {
 const EXTENSION_PROMPT_TYPE_IN_CHAT = 1;
 const EXTENSION_PROMPT_ROLE_SYSTEM = 0;
 
-const FEED_FILE = 'twitterlike-feed.json';
 /** How much of the open roleplay chat a character may react to, when the user turns that on. */
 const SCENE_MESSAGE_LIMIT = 12;
 const SCENE_CHAR_BUDGET = 4000;
 const REQUEST_TIMEOUT_MS = 30_000;
 
 function requestSignal(signal) {
-    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+    if (AbortSignal.timeout && (!signal || AbortSignal.any)) {
+        const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+        return signal ? AbortSignal.any([signal, timeout]) : timeout;
+    }
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    const timer = setTimeout(() => controller.abort(new DOMException('The request timed out.', 'TimeoutError')), REQUEST_TIMEOUT_MS);
+    timer.unref?.();
+    controller.signal.addEventListener('abort', () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+    }, { once: true });
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+    return controller.signal;
 }
 
 // --- settings -------------------------------------------------------------
 
-export function getSettings() {
-    const context = ctx();
-    const normalized = normalizeSettings(context.extensionSettings?.[SETTINGS_KEY]);
-    if (context.extensionSettings) {
-        context.extensionSettings[SETTINGS_KEY] = normalized;
+const storageClients = new WeakMap();
+const storageTransports = new WeakMap();
+const bootstrapSettings = new WeakMap();
+const liveClients = new Set();
+function storage() {
+    const key = ctx().extensionSettings;
+    let client = storageClients.get(key);
+    if (!client) {
+        const transport = createStorageTransport({
+            request: (url, options) => fetch(url, { ...options, headers: ctx().getRequestHeaders(), cache: 'no-store',
+                credentials: 'same-origin', redirect: 'error', signal: requestSignal() }),
+            readJson,
+        });
+        client = createStorageClient({ request: transport.request });
+        storageClients.set(key, client);
+        storageTransports.set(client, transport);
+        liveClients.add(client);
     }
-    return normalized;
+    return client;
+}
+
+globalThis.addEventListener?.('beforeunload', event => {
+    if ([...liveClients].some(client => client.needsUnloadWarning())) {
+        event.preventDefault();
+        event.returnValue = '';
+    }
+});
+
+export async function initializeStorage() { return storage().initialise(); }
+export function getStorageMode() { return storageTransports.get(storage()).mode; }
+export function getSaveStatus(_sessionId) { return storage().getSaveStatus(); }
+export function subscribeSaveStatus(callback) { return storage().subscribeSaveStatus(callback); }
+export function readDraft(sessionId, personaId) { return storage().readDraft(sessionId, personaId); }
+export function saveDraft(sessionId, personaId, value) { return storage().saveDraft(sessionId, personaId, value); }
+export function clearDraft(sessionId, personaId) { return storage().clearDraft(sessionId, personaId); }
+export function resolveDraft(sessionId, personaId, value) { return storage().resolveDraft(sessionId, personaId, value); }
+export function exportRecovery() { return storage().exportRecovery(); }
+export function discardRecoveryAndReload() { return storage().discardRecoveryAndReload(); }
+
+export function getSettings() {
+    if (storage().initialised) return storage().settings;
+    const context = ctx();
+    return normalizeSettings(bootstrapSettings.get(context.extensionSettings) ?? context.extensionSettings?.[SETTINGS_KEY]);
 }
 
 export function updateSettings(patch) {
+    if (patch.carry?.enabled === false) clearCarryover();
+    if (storage().initialised) return storage().updateSettings(patch);
     const context = ctx();
     const next = normalizeSettings({ ...getSettings(), ...patch });
-    if (context.extensionSettings) {
-        context.extensionSettings[SETTINGS_KEY] = next;
-    }
-    context.saveSettingsDebounced?.();
+    bootstrapSettings.set(context.extensionSettings, next);
+    // Bootstrap only. Storage owns migration; never write legacy host settings.
     return next;
 }
 
@@ -72,12 +121,13 @@ export function listSessions() {
 }
 
 export function getSession(sessionId) {
-    return getSettings().sessions[sessionId] ?? null;
+    const sessions = getSettings().sessions;
+    return Object.hasOwn(sessions, sessionId) ? sessions[sessionId] : null;
 }
 
 export function updateSession(sessionId, patch) {
     const settings = getSettings();
-    const current = settings.sessions[sessionId];
+    const current = Object.hasOwn(settings.sessions, sessionId) ? settings.sessions[sessionId] : null;
     if (!current) {
         throw new Error('That timeline session no longer exists.');
     }
@@ -154,31 +204,15 @@ export function createSession({ name = '', type = '', personaId = '', invited = 
 }
 
 /**
- * Removes a timeline for good: its feed file on the host, its session entry and any active
- * pointer at it. Other timelines and the shared character profiles are untouched. If it was
+ * Removes a timeline's feed and session entry together. Legacy files are untouched. If it was
  * the last one, the next open creates a fresh empty timeline.
  */
 export async function deleteSession(sessionId) {
-    const context = ctx();
+    await initializeStorage();
     const settings = getSettings();
     const session = settings.sessions[sessionId];
     if (!session) {
         throw new Error('That timeline session no longer exists.');
-    }
-    const path = session.feedPath || (sessionId === 'legacy' ? settings.shards[0] : '');
-    if (path && isFeedPath(path)) {
-        const response = await fetch('/api/files/delete', {
-            method: 'POST',
-            headers: context.getRequestHeaders(),
-            body: JSON.stringify({ path }),
-            signal: requestSignal(),
-        });
-        // A file that is already gone is the outcome we wanted.
-        if (!response.ok && response.status !== 404) {
-            throw new Error(`Could not delete the timeline file (${response.status})`);
-        }
-    } else if (path) {
-        console.warn('[Hopper] refusing to delete a non-Hopper file while removing its local timeline', path);
     }
     const fresh = getSettings();
     const sessions = { ...fresh.sessions };
@@ -189,6 +223,7 @@ export async function deleteSession(sessionId) {
         activeSessionByPersona: Object.fromEntries(Object.entries(fresh.activeSessionByPersona).filter(([, id]) => id !== sessionId)),
         ...(sessionId === 'legacy' ? { shards: [] } : {}),
     });
+    await flushFeed();
 }
 
 export async function selectSession(sessionId, { personaId = null } = {}) {
@@ -358,194 +393,10 @@ export function avatarUrl(account) {
 
 // --- feed storage ---------------------------------------------------------
 
-const emptyFeed = () => ({ version: 1, posts: [], interactions: [] });
-const INTERACTION_TYPES = new Set(['like', 'repost', 'reply', 'vote']);
-const MAX_DATE_VALUE = 8_640_000_000_000_000;
-const MAX_FEED_BYTES = 20 * 1024 * 1024;
-const MAX_ENCODED_FEED_BYTES = Math.ceil(MAX_FEED_BYTES / 3) * 4 + 1024;
-
-const isObj = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const storedText = (value, max = 0) => (typeof value === 'string' ? (max ? value.slice(0, max) : value) : '');
-const storedId = value => {
-    const id = storedText(value, 120).trim();
-    return /^[a-zA-Z0-9_-]+$/.test(id) ? id : '';
-};
-const storedTime = value => {
-    const number = Number(value);
-    return Number.isFinite(number) && Math.abs(number) <= MAX_DATE_VALUE ? number : 0;
-};
-
-function storedSnapshot(raw) {
-    if (!isObj(raw)) {
-        return null;
-    }
-    const handle = storedText(raw.handle, 20);
-    return {
-        key: storedText(raw.key, 520),
-        kind: storedText(raw.kind, 20),
-        handle: /^[a-z0-9_]{1,20}$/.test(handle) ? handle : '',
-        name: storedText(raw.name, 120),
-    };
-}
-
-function storedPost(raw) {
-    const id = storedId(raw?.id);
-    const authorKey = storedText(raw?.authorKey, 520).trim();
-    if (!id || !authorKey) {
-        return null;
-    }
-    const pollRaw = isObj(raw.poll) ? raw.poll : null;
-    const options = Array.isArray(pollRaw?.options)
-        ? pollRaw.options
-            .filter(option => option && typeof option.text === 'string' && option.text.trim())
-            .slice(0, 4)
-        : [];
-    return {
-        id,
-        authorKey,
-        body: storedText(raw.body, POST_MAX_CHARS),
-        createdAt: storedTime(raw.createdAt),
-        image: isObj(raw.image) && typeof raw.image.url === 'string'
-            ? {
-                url: raw.image.url.slice(0, 4000),
-                prompt: storedText(raw.image.prompt, 2000),
-                ...(Number.isInteger(raw.image.width) && raw.image.width > 0 && Number.isInteger(raw.image.height) && raw.image.height > 0
-                    ? { width: raw.image.width, height: raw.image.height }
-                    : {}),
-            }
-            : null,
-        poll: pollRaw && typeof pollRaw.question === 'string' && options.length >= 2
-            ? {
-                question: pollRaw.question.slice(0, 200),
-                options: options.map((option, index) => ({
-                    id: storedText(option.id, 120) || `option-${index}`,
-                    text: option.text.slice(0, 120),
-                })),
-            }
-            : null,
-        authorSnapshot: storedSnapshot(raw.authorSnapshot),
-    };
-}
-
-function storedInteraction(raw, validPostIds) {
-    const id = storedId(raw?.id);
-    const postId = storedId(raw?.postId);
-    const actorKey = storedText(raw?.actorKey, 520).trim();
-    const type = storedText(raw?.type, 20);
-    if (!id || !postId || !actorKey || !INTERACTION_TYPES.has(type)) {
-        return null;
-    }
-    // An interaction pointing at a post nobody stored can never render or resolve.
-    if (!validPostIds.has(postId)) {
-        return null;
-    }
-    return {
-        id,
-        postId,
-        type,
-        actorKey,
-        content: storedText(raw.content, REPLY_MAX_CHARS) || null,
-        parentInteractionId: storedId(raw.parentInteractionId) || null,
-        pollOptionIndex: Number.isInteger(raw?.pollOptionIndex) && raw.pollOptionIndex >= 0 ? raw.pollOptionIndex : null,
-        createdAt: storedTime(raw.createdAt),
-        actorSnapshot: storedSnapshot(raw.actorSnapshot),
-    };
-}
-
-/**
- * Anything structurally usable becomes a well-formed feed; broken rows are dropped here
- * rather than crashing a render later. A file that cannot be read at all never reaches
- * this function - loadFeed fails closed instead.
- */
-function normalizeFeed(raw) {
-    if (!isObj(raw) || !Array.isArray(raw.posts) || !Array.isArray(raw.interactions)) {
-        return emptyFeed();
-    }
-    const posts = [];
-    const postIds = new Set();
-    for (const item of raw.posts) {
-        const post = storedPost(item);
-        if (!post || postIds.has(post.id)) {
-            continue;
-        }
-        postIds.add(post.id);
-        posts.push(post);
-    }
-    const interactions = [];
-    const interactionIds = new Set();
-    for (const item of raw.interactions) {
-        const interaction = storedInteraction(item, postIds);
-        if (!interaction || interactionIds.has(interaction.id)) {
-            continue;
-        }
-        interactionIds.add(interaction.id);
-        interactions.push(interaction);
-    }
-    return { version: 1, posts, interactions };
-}
-
-/**
- * The feed lives in the user files directory, not in extension settings. Both
- * extensionSettings and accountStorage serialise into settings.json, and every write there
- * re-serialises the whole file and copies it into a 50-deep backup rotation.
- *
- * Fails closed: an unreadable configured feed throws instead of coming back as an empty
- * timeline, because a writable empty feed would let the next save erase real history.
- */
-export async function loadFeed(sessionId = ensureActiveSession().id) {
-    const settings = getSettings();
-    const session = settings.sessions[sessionId];
-    if (!session) {
-        throw new Error('That timeline session no longer exists.');
-    }
-    const path = session.feedPath || (sessionId === 'legacy' ? settings.shards[0] : '');
-    if (!path) {
-        return emptyFeed();
-    }
-    if (!isFeedPath(path)) {
-        throw new Error('The saved timeline path is not a Hopper timeline file.');
-    }
-    const url = `${path}?t=${Date.now()}`;
-    let text = '';
-    try {
-        const response = await fetch(url, { cache: 'no-store', signal: requestSignal() });
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`);
-        }
-        // Read as text, not json(): browsers word the parse failure differently, and the
-        // body itself is the only thing that says what actually went wrong.
-        text = await response.text();
-        const encoded = /^[A-Za-z0-9+/\s=]+$/.test(text);
-        if (text.length > MAX_ENCODED_FEED_BYTES || (text.length > MAX_FEED_BYTES && !encoded)) {
-            throw new Error('the file is larger than 20 MB');
-        }
-    } catch (error) {
-        console.error('[Hopper] the saved timeline could not be fetched', url, error);
-        throw new Error(`The saved timeline could not be read from ${path} (${error.message}). Try again, or reset the timeline to start over.`);
-    }
-    // An interrupted or failed write leaves an empty file behind. There is no history in
-    // there to protect, so start over rather than locking the user out of their feed.
-    if (!text.trim()) {
-        return emptyFeed();
-    }
-    let raw = parseJson(text);
-    if (raw === null && /^[A-Za-z0-9+/\s=]+$/.test(text)) {
-        // Some hosts store the upload payload verbatim instead of decoding it, leaving the
-        // feed on disk as base64. Read it back rather than calling the timeline unreadable.
-        const decoded = fromBase64(text);
-        if (decoded.length > MAX_FEED_BYTES) {
-            throw new Error(`The saved timeline at ${path} is larger than 20 MB.`);
-        }
-        raw = parseJson(decoded);
-    }
-    if (!isObj(raw) || !Array.isArray(raw.posts) || !Array.isArray(raw.interactions)) {
-        console.error('[Hopper] the saved timeline is not a timeline file', url, text.slice(0, 300));
-        throw new Error(`The file at ${path} is not a timeline - it starts with "${text.trim().slice(0, 40)}". If that looks like a web page, the server did not hand back the saved file.`);
-    }
-    if (Number(raw.version ?? 1) > 1) {
-        throw new Error(`The file at ${path} uses a newer timeline format.`);
-    }
-    return normalizeFeed(raw);
+export async function loadFeed(sessionId) {
+    await initializeStorage();
+    sessionId ??= ensureActiveSession().id;
+    return storage().feed(sessionId);
 }
 
 function parseJson(text) {
@@ -553,15 +404,6 @@ function parseJson(text) {
         return JSON.parse(text.replace(/^\uFEFF/, ''));
     } catch {
         return null;
-    }
-}
-
-function fromBase64(text) {
-    try {
-        const binary = atob(text.replace(/\s/g, ''));
-        return new TextDecoder().decode(Uint8Array.from(binary, char => char.charCodeAt(0)));
-    } catch {
-        return '';
     }
 }
 
@@ -574,92 +416,6 @@ async function readJson(response, what) {
         throw new Error(`${what} answered with "${text.trim().slice(0, 40)}" instead of data. Is this SillyBunny tab still signed in?`);
     }
     return parsed;
-}
-
-function toBase64(text) {
-    const bytes = new TextEncoder().encode(text);
-    let binary = '';
-    for (const byte of bytes) {
-        binary += String.fromCharCode(byte);
-    }
-    return btoa(binary);
-}
-
-function isFeedPath(path) {
-    return typeof path === 'string' && /^\/user\/files\/twitterlike-feed(?:-[a-zA-Z0-9_-]+)?\.json$/.test(path);
-}
-
-function shortHash(value) {
-    let hash = 2166136261;
-    for (const char of String(value)) {
-        hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
-    }
-    return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-function sessionFileName(session) {
-    const existing = session.feedPath.split('/').pop();
-    if (existing && isFeedPath(`/user/files/${existing}`)) {
-        return existing;
-    }
-    if (session.id === 'legacy') {
-        return FEED_FILE;
-    }
-    const safe = session.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80) || 'timeline';
-    const changed = safe !== session.id;
-    return `twitterlike-feed-${safe}${changed ? `-${shortHash(session.id)}` : ''}.json`;
-}
-
-async function uploadFeed(feed, sessionId, signal) {
-    const context = ctx();
-    const session = getSession(sessionId);
-    if (!session) {
-        throw new Error('That timeline session no longer exists.');
-    }
-    const body = JSON.stringify({ version: 1, posts: feed.posts, interactions: feed.interactions });
-    if (body.length > MAX_FEED_BYTES) {
-        throw new Error('The feed is too large to save safely (20 MB limit).');
-    }
-    const response = await fetch('/api/files/upload', {
-        method: 'POST',
-        headers: context.getRequestHeaders(),
-        body: JSON.stringify({ name: sessionFileName(session), data: toBase64(body) }),
-        signal: requestSignal(signal),
-    });
-    if (!response.ok) {
-        throw new Error(`Could not save the feed (${response.status})`);
-    }
-    const uploaded = await readJson(response, 'The file upload');
-    const path = isFeedPath(uploaded.path) ? uploaded.path : session.feedPath;
-    if (!isFeedPath(path)) {
-        throw new Error('The file upload did not return a valid Hopper timeline path.');
-    }
-    if (!isFeedPath(uploaded.path)) {
-        // The endpoint already overwrote the trusted filename. Keep memory on that commit
-        // instead of reporting failure and letting an older in-memory feed overwrite it.
-        console.error('[Hopper] the feed was saved but the upload response omitted its path; retaining the existing pointer');
-    }
-    const settings = getSettings();
-    const firstPath = !settings.sessions[sessionId]?.feedPath;
-    if (settings.sessions[sessionId]?.feedPath !== path) {
-        updateSettings({
-            sessions: {
-                ...settings.sessions,
-                [sessionId]: { ...settings.sessions[sessionId], feedPath: path },
-            },
-            ...(sessionId === 'legacy' ? { shards: [path] } : {}),
-        });
-        if (firstPath && typeof context.saveSettings === 'function') {
-            try {
-                await context.saveSettings();
-            } catch (error) {
-                // The feed upload already committed. Keep memory aligned with it and let the
-                // debounced settings write retry the new pointer instead of rolling back history.
-                console.error('[Hopper] the feed was saved but its path could not be flushed immediately', error);
-            }
-        }
-    }
-    return path;
 }
 
 // The picker's accept="image/*" is advisory only; validate before buffering anything.
@@ -714,103 +470,44 @@ export async function uploadImage(file) {
     return path;
 }
 
-const saveStates = new Map();
-
 function snapshotFeed(feed) {
-    return structuredClone({ version: 1, posts: feed.posts, interactions: feed.interactions });
+    return structuredClone({ version: 1, posts: feed.posts, interactions: feed.interactions, ...(feed.epoch !== undefined ? { epoch: feed.epoch } : {}) });
 }
 
-/**
- * One upload at a time, so an older write can never finish after a newer one. A failed
- * upload keeps its snapshot queued (unless something newer arrived) so flushFeed can
- * retry it - data is only dropped from the queue once it is durable.
- */
-function saveState(sessionId) {
-    let state = saveStates.get(sessionId);
-    if (!state) {
-        state = { pending: null, timer: 0, chain: Promise.resolve(), latestRevision: 0 };
-        saveStates.set(sessionId, state);
-    }
-    return state;
-}
-
-function queueFeed(feed, sessionId) {
-    const state = saveState(sessionId);
-    clearTimeout(state.timer);
-    state.timer = 0;
-    state.pending = {
-        revision: ++state.latestRevision,
-        feed: snapshotFeed(feed),
-    };
-}
-
-function enqueueSave(sessionId) {
-    const state = saveState(sessionId);
-    clearTimeout(state.timer);
-    state.timer = 0;
-    const pending = state.pending;
-    state.pending = null;
-    if (!pending) {
-        return state.chain;
-    }
-    const attempt = state.chain.then(() => uploadFeed(pending.feed, sessionId));
-    state.chain = attempt.then(() => {}, error => {
-        console.error('[Hopper] feed save failed', error);
-        // A failed old upload must never come back from the dead after a newer revision.
-        if (state.latestRevision === pending.revision && !state.pending) {
-            state.pending = pending;
-        }
-    });
-    return attempt;
-}
-
-async function flushSession(sessionId) {
-    const state = saveState(sessionId);
-    clearTimeout(state.timer);
-    state.timer = 0;
-    while (true) {
-        const chain = state.chain;
-        await chain;
-        // Another caller may have appended a write while this flush was waiting.
-        if (chain !== state.chain) {
-            continue;
-        }
-        if (!state.pending) {
-            return;
-        }
-        // One explicit attempt per loop. Failure is retained for the next flush and
-        // propagated to the caller instead of spinning forever.
-        await enqueueSave(sessionId);
-    }
+export function queueFeed(feed, sessionId = ensureActiveSession().id) {
+    storage().queue(feed, sessionId);
 }
 
 /** Saves pending visible edits first, then commits this exact transactional snapshot. */
-export async function writeFeed(feed, sessionId = ensureActiveSession().id, { signal } = {}) {
-    await flushSession(sessionId);
-    const state = saveState(sessionId);
+export async function writeFeed(feed, sessionId, options = {}) {
     const snapshot = snapshotFeed(feed);
-    const attempt = state.chain.then(() => {
-        signal?.throwIfAborted();
-        return uploadFeed(snapshot, sessionId, signal);
-    });
-    // Keep the queue usable after a rejected transaction, but let this caller see its error.
-    state.chain = attempt.then(() => {}, () => {});
-    return attempt;
+    await initializeStorage();
+    sessionId ??= ensureActiveSession().id;
+    return storage().write(snapshot, sessionId, { baseFeed: feed, ...options });
+}
+
+export async function replaceFeed(feed, sessionId) {
+    await initializeStorage();
+    sessionId ??= ensureActiveSession().id;
+    const committed = await storage().write(snapshotFeed(feed), sessionId, { replace: true });
+    Object.assign(feed, committed);
+    return feed;
+}
+
+export async function syncFeed(feed, sessionId) {
+    await initializeStorage();
+    sessionId ??= ensureActiveSession().id;
+    return storage().sync(feed, sessionId);
 }
 
 /** Liking three posts in a row should be one write, not three. */
 export function saveFeedDebounced(feed, delay = 1200, sessionId = ensureActiveSession().id) {
-    const state = saveState(sessionId);
-    queueFeed(feed, sessionId);
-    state.timer = setTimeout(() => { enqueueSave(sessionId).catch(() => {}); }, delay);
+    storage().queue(feed, sessionId, delay);
 }
 
 /** Waits out any in-flight write, then writes whatever is still unsaved. */
-export async function flushFeed(sessionId = '') {
-    if (sessionId) {
-        return flushSession(sessionId);
-    }
-    return Promise.all([...saveStates.keys()].map(flushSession));
+export async function flushFeed(_sessionId = '') {
+    return storage().flush();
 }
 
 // --- generation -----------------------------------------------------------
@@ -852,7 +549,12 @@ function reasoningOverrides(service, profileId) {
     }
 }
 
+// ponytail: serialise Hopper's fallback calls; other host extensions can still change the
+// shared response length. generateRawData uses the same global state as generateRaw.
+let rawGenerationChain = Promise.resolve();
+
 async function runGeneration(messages, maxTokens, signal) {
+    signal?.throwIfAborted();
     const context = ctx();
     const settings = getSettings();
     const service = context.ConnectionManagerRequestService;
@@ -868,6 +570,7 @@ async function runGeneration(messages, maxTokens, signal) {
             includePreset: false,
             includeInstruct: false,
         }, reasoningOverrides(service, settings.profileId));
+        signal?.throwIfAborted();
         return typeof result === 'string' ? result : (result?.content ?? '');
     }
 
@@ -875,10 +578,19 @@ async function runGeneration(messages, maxTokens, signal) {
     // substituteParams with the globals, so the caller must not rely on {{macros}}.
     const system = messages.filter(message => message.role === 'system').map(message => message.content).join('\n\n');
     const prompt = messages.filter(message => message.role !== 'system').map(message => message.content).join('\n\n');
-    return context.generateRaw({ prompt, systemPrompt: system, responseLength: maxTokens, signal });
+    const request = rawGenerationChain.then(() => {
+        signal?.throwIfAborted();
+        return context.generateRaw({ prompt, systemPrompt: system, responseLength: maxTokens, signal });
+    });
+    // Keep the lock until the host settles, even if it ignores cancellation.
+    rawGenerationChain = request.then(() => {}, () => {});
+    const result = await request;
+    signal?.throwIfAborted();
+    return result;
 }
 
 async function generateProfilesFor(accounts, allAccounts, signal, { avoid = null } = {}) {
+    signal?.throwIfAborted();
     if (!accounts.length) {
         return {};
     }
@@ -887,6 +599,7 @@ async function generateProfilesFor(accounts, allAccounts, signal, { avoid = null
     const avoided = avoid ?? others.map(account => account.handle);
     const messages = buildProfileMessages(accounts, { avoid: avoided });
     const raw = await runGeneration(messages, getSettings().maxTokens, signal);
+    signal?.throwIfAborted();
     try {
         return parseProfileResponse(raw, accounts, others, avoided);
     } catch (error) {
@@ -895,17 +608,42 @@ async function generateProfilesFor(accounts, allAccounts, signal, { avoid = null
     }
 }
 
+function saveGeneratedProfiles(profiles, previous, signal) {
+    signal?.throwIfAborted();
+    const current = getSettings().profiles;
+    const unchanged = Object.fromEntries(Object.entries(profiles).filter(([key]) =>
+        JSON.stringify(previous[key]) === JSON.stringify(current[key])));
+    if (Object.keys(unchanged).length) {
+        updateSettings({ profiles: { ...current, ...unchanged } });
+    }
+    return unchanged;
+}
+
 /**
  * Generates the persona's timeline profile (name, handle, bio, location) with the same
  * connection that writes posts, from the persona description. Returns the profile or null.
  */
-export async function generatePersonaProfile(sessionId = ensureActiveSession().id, { signal } = {}) {
+export async function generatePersonaProfile(sessionId, { signal } = {}) {
+    signal?.throwIfAborted();
+    sessionId ??= ensureActiveSession().id;
+    const previous = getSession(sessionId);
     const accounts = await currentAccounts(sessionId);
+    signal?.throwIfAborted();
     const persona = accounts.find(account => account.kind === KIND_PERSONA) ?? null;
     if (!persona) {
         throw new Error('Set a persona for this timeline first.');
     }
     const profiles = await generateProfilesFor([persona], accounts, signal);
+    signal?.throwIfAborted();
+    const current = getSession(sessionId);
+    if (!current) {
+        throw new Error('That timeline session no longer exists.');
+    }
+    if (previous.personaId !== current.personaId
+        || JSON.stringify(previous.personaProfile) !== JSON.stringify(current.personaProfile)
+        || JSON.stringify(previous.scenarioNoteIds) !== JSON.stringify(current.scenarioNoteIds)) {
+        throw new Error('The persona or its profile changed while generation was running. Your edits were kept.');
+    }
     const profile = profiles[persona.key];
     if (!profile) {
         return null;
@@ -917,18 +655,26 @@ export async function generatePersonaProfile(sessionId = ensureActiveSession().i
  * Writes a character a fresh timeline profile (name, handle, bio, location), ruling out its
  * current handle and everyone else's, and saves it. Returns the profile or null.
  */
-export async function regenerateProfile(accountKey, sessionId = ensureActiveSession().id, { signal } = {}) {
+export async function regenerateProfile(accountKey, sessionId, { signal } = {}) {
+    signal?.throwIfAborted();
+    sessionId ??= ensureActiveSession().id;
+    const previous = getSettings().profiles;
     const accounts = await currentAccounts(sessionId);
+    signal?.throwIfAborted();
     const account = accounts.find(item => item.key === accountKey) ?? null;
     if (!account || account.kind !== KIND_CHARACTER) {
         throw new Error('Only characters can be given a new profile here.');
     }
     const profiles = await generateProfilesFor([account], accounts, signal, { avoid: accounts.map(item => item.handle) });
+    signal?.throwIfAborted();
     const profile = profiles[account.key];
     if (!profile) {
         return null;
     }
-    updateSettings({ profiles: { ...getSettings().profiles, [account.key]: profile } });
+    const saved = saveGeneratedProfiles(profiles, previous, signal);
+    if (!saved[account.key]) {
+        throw new Error('That profile changed while generation was running. Your edits were kept.');
+    }
     return profile;
 }
 
@@ -936,16 +682,20 @@ export async function regenerateProfile(accountKey, sessionId = ensureActiveSess
  * Fresh profiles for every invited character of a timeline, in one request. Every current
  * handle is ruled out, so they all change. Returns how many profiles were written.
  */
-export async function regenerateAllProfiles(sessionId = ensureActiveSession().id, { signal } = {}) {
+export async function regenerateAllProfiles(sessionId, { signal } = {}) {
+    signal?.throwIfAborted();
+    sessionId ??= ensureActiveSession().id;
+    const previous = getSettings().profiles;
     const accounts = await currentAccounts(sessionId);
+    signal?.throwIfAborted();
     const characters = accounts.filter(account => account.kind === KIND_CHARACTER);
     if (!characters.length) {
         throw new Error('Invite at least one character first.');
     }
     const profiles = await generateProfilesFor(characters, accounts, signal, { avoid: accounts.map(account => account.handle) });
-    const written = Object.keys(profiles).length;
-    if (written) {
-        updateSettings({ profiles: { ...getSettings().profiles, ...profiles } });
+    const written = Object.keys(saveGeneratedProfiles(profiles, previous, signal)).length;
+    if (!written && Object.keys(profiles).length) {
+        throw new Error('The profiles changed while generation was running. Your edits were kept.');
     }
     return written;
 }
@@ -976,20 +726,45 @@ export function clearStrangers(sessionId = ensureActiveSession().id) {
     return cleared;
 }
 
-export async function generatePostImage(prompt, signal) {
+export async function generatePostImage(prompt, signal, onProgress = () => {}) {
+    signal?.throwIfAborted();
     const context = ctx();
     if (typeof context.executeSlashCommandsWithOptions !== 'function') {
         return '';
     }
+    const controller = new AbortController();
+    let command = '';
+    const onAbort = () => {
+        controller.abort();
+        onProgress(command.startsWith('/qig ')
+            ? 'Quick Image Gen cannot cancel this request from Hopper. Waiting for it to finish; its image will be discarded.'
+            : 'Image cancellation requested. Waiting for the provider; its image will be discarded.');
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
         // The prompt is model output, so it is quoted and escaped: unquoted, its text could
         // parse as named flags (quiet=false gallery=true ...) instead of the image
         // description. quiet=true returns the path instead of posting into the open chat.
         const quoted = `"${inertText(prompt).replace(/[\\"]/g, '\\$&').replace(/\s+/g, ' ').trim()}"`;
+        command = imageCommandFor(context, quoted);
+        // The slash runner reads a controller, not an AbortSignal option. /imagine listens
+        // on that controller only after preparing its prompt, so replay an earlier abort.
+        const abortController = {
+            signal: { get aborted() { return controller.signal.aborted; }, isQuiet: true, reason: 'Hopper stopped.' },
+            addEventListener(type, listener) {
+                controller.signal.addEventListener(type, listener, { once: true });
+                if (type === 'abort' && controller.signal.aborted) {
+                    listener(new Event('abort'));
+                }
+            },
+            removeEventListener: (...args) => controller.signal.removeEventListener(...args),
+        };
+        signal?.throwIfAborted();
         const result = await context.executeSlashCommandsWithOptions(
-            imageCommandFor(context, quoted),
-            { handleExecutionErrors: true, signal },
+            command,
+            { handleParserErrors: false, handleExecutionErrors: false, abortController },
         );
+        signal?.throwIfAborted();
         const pipe = typeof result?.pipe === 'string' ? result.pipe.trim() : '';
         // Anything that is not a path or URL is a status line ("QIG failed: ..."), not a picture.
         if (!/^(\/|https?:\/\/|data:image\/|blob:)/i.test(pipe)) {
@@ -1000,8 +775,14 @@ export async function generatePostImage(prompt, signal) {
         }
         return pipe;
     } catch (error) {
+        signal?.throwIfAborted();
+        if (error?.name === 'AbortError') {
+            throw error;
+        }
         console.warn('[Hopper] image generation failed, publishing text only', error);
         return '';
+    } finally {
+        signal?.removeEventListener('abort', onAbort);
     }
 }
 
@@ -1048,13 +829,16 @@ function currentScene(settings) {
     return { names: [...names], lines };
 }
 
-export async function runRefresh({ sessionId = ensureActiveSession().id, feed, signal, onProgress = () => {}, onPartial = () => {}, topic = '' } = {}) {
+export async function runRefresh({ sessionId, feed, signal, onProgress = () => {}, onPartial = () => {}, topic = '' } = {}) {
+    signal?.throwIfAborted();
+    sessionId ??= ensureActiveSession().id;
     const settings = getSettings();
     const session = settings.sessions[sessionId];
     if (!session) {
         throw new Error('That timeline session no longer exists.');
     }
     const accounts = await currentAccounts(sessionId);
+    signal?.throwIfAborted();
     const persona = accounts.find(account => account.kind === KIND_PERSONA) ?? null;
 
     const active = selectParticipants(accounts, settings, {
@@ -1072,15 +856,12 @@ export async function runRefresh({ sessionId = ensureActiveSession().id, feed, s
     if (needProfiles.length) {
         onProgress('Writing profiles...');
         const profiles = await generateProfilesFor(needProfiles, accounts, signal);
-        profilesWritten = Object.keys(profiles).length;
-        if (profilesWritten) {
-            // Fresh read: the user may have edited profiles while generation was running.
-            updateSettings({ profiles: { ...getSettings().profiles, ...profiles } });
-        }
+        profilesWritten = Object.keys(saveGeneratedProfiles(profiles, settings.profiles, signal)).length;
     }
 
     // Re-derive so freshly generated handles are the ones the prompt advertises.
     const freshAccounts = await currentAccounts(sessionId);
+    signal?.throwIfAborted();
     const freshPersona = freshAccounts.find(account => account.kind === KIND_PERSONA) ?? persona;
     const current = getSettings();
     const currentSession = current.sessions[sessionId];
@@ -1144,7 +925,6 @@ export async function runRefresh({ sessionId = ensureActiveSession().id, feed, s
         allowTrends: !topic,
     });
     await commitBatch(result, batch);
-    updateSession(sessionId, { lastRefreshAt: Date.now() });
     result.profilesWritten = profilesWritten;
     return result;
 }
@@ -1157,6 +937,7 @@ async function generateBatch(messages, maxTokens, { signal, onProgress, active }
             ? messages
             : [...messages, { role: 'user', content: buildCorrectionMessage(lastError, active.map(a => a.handle)) }];
         const raw = await runGeneration(attemptMessages, maxTokens, signal);
+        signal?.throwIfAborted();
         try {
             const parsed = parseRefreshResponse(raw);
             if (parsed.salvaged) {
@@ -1183,12 +964,14 @@ async function generateBatch(messages, maxTokens, { signal, onProgress, active }
  * activity-at-a-time paths so both persist the same way.
  */
 async function commitBatch(result, { sessionId, feed, signal, onProgress, onPartial, settings }) {
+    signal?.throwIfAborted();
     if (settings.images.enabled) {
         const withPrompts = result.posts.filter(post => post.image?.prompt);
         for (const [index, post] of withPrompts.entries()) {
             signal?.throwIfAborted();
             onProgress(`Drawing image ${index + 1} of ${withPrompts.length}...`);
-            const url = await generatePostImage(post.image.prompt, signal);
+            const url = await generatePostImage(post.image.prompt, signal, onProgress);
+            signal?.throwIfAborted();
             // A failed image publishes a clean text-only post rather than exposing the prompt.
             post.image = url ? { url, prompt: post.image.prompt } : null;
             if (!url) {
@@ -1199,50 +982,59 @@ async function commitBatch(result, { sessionId, feed, signal, onProgress, onPart
 
     signal?.throwIfAborted();
 
+    const reconcile = posts => {
+        const generatedIds = new Set(result.interactions.map(item => item.id));
+        const interactions = reconcileInteractions(posts, [...feed.interactions, ...result.interactions]);
+        const kept = interactions.filter(item => generatedIds.has(item.id));
+        if (kept.length < result.interactions.length) {
+            result.warnings.push('reactions: skipped activity whose target changed while the refresh was running');
+        }
+        result.interactions = kept;
+        return interactions;
+    };
+
     // Persist the whole future state before touching anything the user can see: a failed
     // save must not leave phantom posts that vanish on reload while lastRefreshAt claims
     // the refresh happened.
+    const posts = [...feed.posts, ...result.posts];
     const candidate = {
         version: 1,
-        posts: [...feed.posts, ...result.posts],
-        interactions: [...feed.interactions, ...result.interactions],
+        posts,
+        interactions: reconcile(posts),
     };
-    const revisionBefore = saveState(sessionId).latestRevision;
-    await writeFeed(candidate, sessionId, { signal });
-
-    // A successful upload is the commit point. Cancellation after it must not leave the
-    // durable feed ahead of the in-memory feed and refresh timestamp.
-    feed.posts.push(...result.posts);
-    feed.interactions.push(...result.interactions);
-
-    // The user keeps curating while the model writes. A like or delete made during the
-    // upload queued a snapshot that predates these rows; re-queue the merged feed so that
-    // snapshot cannot land afterwards and drop what was just committed.
-    if (saveState(sessionId).latestRevision !== revisionBefore) {
-        saveFeedDebounced(feed, 1200, sessionId);
-    }
-
+    const freshSession = getSession(sessionId);
+    const sessionPatch = { lastRefreshAt: Date.now() };
     if (result.strangers.length) {
         // Strangers are session records: a stranger a later refresh talks to must still exist.
-        const freshSession = getSession(sessionId);
-        updateSession(sessionId, { strangers: [...(freshSession?.strangers ?? []), ...result.strangers] });
+        sessionPatch.strangers = [...(freshSession?.strangers ?? []), ...result.strangers];
     }
 
     if (result.trends?.length) {
         // Made-up trending topics: the newest set replaces the last one.
-        updateSession(sessionId, { trends: result.trends });
+        sessionPatch.trends = result.trends;
     }
 
     if (result.follows.length) {
         // Merge into the freshest settings so a follow made manually while the model was
         // thinking is not overwritten by this refresh's snapshot.
-        const freshSession = getSession(sessionId);
         const follows = { ...freshSession.follows };
         for (const { actorKey, targetKey } of result.follows) {
             follows[actorKey] = [...new Set([...(follows[actorKey] ?? []), targetKey])];
         }
-        updateSession(sessionId, { follows });
+        sessionPatch.follows = follows;
     }
+    onProgress('Saving generated activity...');
+    const generatedInteractionIds = result.interactions.map(item => item.id);
+    const committed = await writeFeed(candidate, sessionId, { signal, sessionPatch, baseFeed: feed, generatedInteractionIds });
+    // Feed, strangers, follows and refresh time share one commit, including concurrent edits.
+    Object.assign(feed, committed);
+    const savedInteractions = new Map(committed.interactions.map(item => [item.id, item]));
+    result.interactions = generatedInteractionIds.flatMap(id => savedInteractions.has(id) ? [savedInteractions.get(id)] : []);
+    if (result.interactions.length < generatedInteractionIds.length) {
+        result.warnings.push('reactions: skipped activity whose target changed while the refresh was running');
+    }
+    const savedPosts = new Map(committed.posts.map(item => [item.id, item]));
+    result.posts = result.posts.flatMap(post => savedPosts.has(post.id) ? [savedPosts.get(post.id)] : []);
 
     try {
         onPartial(result);
@@ -1324,11 +1116,12 @@ async function runIncrementalRefresh(batch) {
             signal?.throwIfAborted();
             const wave = jobs.slice(start, start + phaseWidth);
             const requestAccounts = await currentAccounts(sessionId);
+            signal?.throwIfAborted();
             onProgress(wave.length > 1
-                ? `Writing ${wave.length} ${phase} at once...`
+                ? `Writing ${wave.length} ${phase} ${settings.profileId ? 'at once' : 'one at a time'}...`
                 : `${wave[0].kind === 'like' ? 'Like or vote' : `${wave[0].kind[0].toUpperCase()}${wave[0].kind.slice(1)}`} ${wave[0].index} of ${wave[0].total}...`);
 
-            await Promise.all(wave.map(async (baseJob) => {
+            const outcomes = await Promise.allSettled(wave.map(async (baseJob) => {
                 const job = baseJob.kind === 'post' && !cast.length
                     ? { ...baseJob, strangers: session.ambient ? Math.max(0, MAX_NEW_STRANGERS_PER_REFRESH - all.strangers.length) : 0 }
                     : baseJob;
@@ -1349,7 +1142,9 @@ async function runIncrementalRefresh(batch) {
                     return;
                 }
                 const commit = commits.then(async () => {
+                    signal?.throwIfAborted();
                     const liveAccounts = await currentAccounts(sessionId);
+                    signal?.throwIfAborted();
                     const result = materializeRefresh(generated.parsed, {
                         accounts: liveAccounts,
                         allowedActorKeys: [...activeKeys],
@@ -1387,6 +1182,10 @@ async function runIncrementalRefresh(batch) {
                 commits = commit;
                 await commit;
             }));
+            const failed = outcomes.find(outcome => outcome.status === 'rejected');
+            if (failed) {
+                throw failed.reason;
+            }
         }
     };
 
@@ -1427,12 +1226,6 @@ async function runIncrementalRefresh(batch) {
     if (!committedRequests && firstTransportError) {
         throw firstTransportError;
     }
-    if (all.strangers.length) {
-        await currentAccounts(sessionId);
-    }
-    if (committedRequests) {
-        updateSession(sessionId, { lastRefreshAt: Date.now() });
-    }
     return all;
 }
 
@@ -1466,7 +1259,7 @@ export function clearCarryover() {
  * default; clears itself whenever it has nothing to say, so a disabled or empty feed never
  * leaves a stale block behind.
  */
-export async function applyCarryover(feed, sessionId = ensureActiveSession().id, { isCurrent = () => true } = {}) {
+export async function applyCarryover(feed, sessionId, { isCurrent = () => true } = {}) {
     const settings = getSettings();
     if (!settings.carry.enabled) {
         if (isCurrent()) {
@@ -1475,7 +1268,23 @@ export async function applyCarryover(feed, sessionId = ensureActiveSession().id,
         return '';
     }
 
+    sessionId ??= ensureActiveSession().id;
+    const carrySnapshot = JSON.stringify(settings.carry);
+    const stillCurrent = () => {
+        if (!isCurrent()) {
+            return false;
+        }
+        const current = getSettings();
+        if (!current.carry.enabled) {
+            clearCarryover();
+            return false;
+        }
+        return carrySnapshot === JSON.stringify(current.carry);
+    };
     const accounts = await currentAccounts(sessionId);
+    if (!stillCurrent()) {
+        return '';
+    }
     const since = Date.now() - settings.carry.hours * 3600 * 1000;
     const lines = digestLines(feed.posts, feed.interactions, accounts, {
         since,
@@ -1487,19 +1296,24 @@ export async function applyCarryover(feed, sessionId = ensureActiveSession().id,
     const context = ctx();
     if (block && typeof context.getTokenCountAsync === 'function') {
         let kept = [...lines];
-        while (kept.length && await context.getTokenCountAsync(buildCarryoverBlock(kept)) > 1024) {
+        while (kept.length) {
+            const tokens = await context.getTokenCountAsync(buildCarryoverBlock(kept));
+            if (!stillCurrent()) {
+                return '';
+            }
+            if (tokens <= 1024) {
+                break;
+            }
             kept.shift();
         }
         block = buildCarryoverBlock(kept);
     }
 
-    if (!block) {
-        if (isCurrent()) {
-            clearCarryover();
-        }
+    if (!stillCurrent()) {
         return '';
     }
-    if (!isCurrent()) {
+    if (!block) {
+        clearCarryover();
         return '';
     }
     context.setExtensionPrompt(

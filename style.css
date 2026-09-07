@@ -143,9 +143,10 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
 .sbtw-shell {
     display: grid;
     grid-template-columns: minmax(0, 42rem) 17rem;
-    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
     grid-template-areas:
         'nav nav'
+        'status status'
         'main rail';
     justify-content: center;
     gap: var(--sbtw-gap);
@@ -256,6 +257,7 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
         grid-template-columns: minmax(0, 1fr);
         grid-template-areas:
             'nav'
+            'status'
             'main';
         justify-content: stretch;
     }
@@ -422,6 +424,7 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
 
 .sbtw-tabs {
     display: flex;
+    flex-wrap: wrap;
     border-bottom: 1px solid var(--sbtw-divider);
 }
 
@@ -1104,14 +1107,75 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
     }
 }
 
-.sbtw-status {
-    flex: 0 1 auto;
+.sbtw-workspace-status {
+    grid-area: status;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    width: 100%;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    padding-bottom: 0.5rem;
+    border-bottom: 1px solid var(--sbtw-divider);
+    text-align: left;
+}
+
+.sbtw-workspace-status > .sbtw-btn {
+    flex: none;
+}
+
+.sbtw-status-lines {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 12rem;
+    min-width: 0;
+    max-height: 25dvh;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+}
+
+.sbtw-status,
+.sbtw-save-status {
+    white-space: normal;
     color: var(--sbtw-muted);
     font-size: 0.85em;
+}
+
+.sbtw-status:empty {
+    display: none;
+}
+
+.sbtw-save-status[data-state='error'] {
+    color: var(--sbtw-danger);
+}
+
+.sbtw-storage-mode {
+    flex: 1 1 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.sbtw-recovery {
+    flex: 1 1 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.sbtw-recovery > summary {
+    cursor: pointer;
+    width: fit-content;
+    min-height: 44px;
+    padding-block: 0.5rem;
+}
+
+.sbtw-recovery > summary:focus-visible {
+    outline: 2px solid var(--sbtw-focus);
+    outline-offset: 2px;
+}
+
+.sbtw-more {
+    align-self: flex-start;
+    margin-block: 0.6rem;
 }
 
 /* --- profile, notifications, rail --------------------------------------- */
@@ -1163,6 +1227,11 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
     font-weight: 600;
 }
 
+.sbtw-section > .sbtw-list > .sbtw-reply {
+    padding-block: var(--sbtw-gap);
+    border-bottom: 1px solid var(--sbtw-divider);
+}
+
 .sbtw-notification {
     display: flex;
     gap: 0.6rem;
@@ -1183,6 +1252,18 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
 
 .sbtw-notification-main {
     min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.sbtw-notification-preview {
+    margin-top: 0.25rem;
+    color: var(--sbtw-muted);
+}
+
+.sbtw-unread {
+    color: var(--sbtw-accent);
+    font-size: 0.85em;
+    font-weight: 600;
 }
 
 /* Arrived since the last visit: a faint accent wash, the way unread rows look on the real thing. */
@@ -1473,6 +1554,7 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
     .sbtw-notification,
     .sbtw-poll-option,
     .sbtw-btn,
+    .sbtw-section > summary,
     .sbtw-settings-group > summary,
     .sbtw-shell .sbtw-trend {
         min-height: 44px;
@@ -1575,10 +1657,15 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .sbtw-action,
-    .sbtw-poll-bar,
-    .sbtw-settings-group > summary::after {
-        transition: none;
+    :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo),
+    :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo)::before,
+    :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo)::after,
+    :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo) *,
+    :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo) *::before,
+    :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo) *::after {
+        transition: none !important;
+        animation: none !important;
+        scroll-behavior: auto !important;
     }
 
     .sbtw-action-on {
@@ -1586,10 +1673,15 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
     }
 }
 
-body.reduced-motion .sbtw-action,
-body.reduced-motion .sbtw-poll-bar,
-body.reduced-motion .sbtw-settings-group > summary::after {
-    transition: none;
+body.reduced-motion :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo),
+body.reduced-motion :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo)::before,
+body.reduced-motion :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo)::after,
+body.reduced-motion :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo) *,
+body.reduced-motion :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo) *::before,
+body.reduced-motion :is(.sbtw-shell, .sbtw-drawer, .sbtw-launch, .sbtw-undo) *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
 }
 
 body.reduced-motion .sbtw-action-on {
