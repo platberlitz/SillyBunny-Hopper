@@ -270,20 +270,23 @@ function patchStatus() {
         return;
     }
     const saved = api.getSaveStatus(state.session?.id);
-    const message = state.draftError || state.syncError || saved.message || ({ saved: 'Saved', saving: 'Saving...', error: 'Changes could not be saved.' })[saved.state];
-    const status = state.body.querySelector('.sbtw-status');
-    const save = state.body.querySelector('.sbtw-save-status');
-    if (status && status.textContent !== state.status) {
-        status.textContent = state.status;
+    const saveState = state.draftError || state.syncError ? 'error' : saved.state;
+    if (state.body.dataset) {
+        state.body.dataset.saveState = saveState;
     }
-    if (save) {
+    const message = state.draftError || state.syncError || saved.message || ({ saved: 'Saved', saving: 'Saving...', error: 'Changes could not be saved.' })[saved.state];
+    for (const status of state.body.querySelectorAll('.sbtw-status')) {
+        if (status.textContent !== state.status) {
+            status.textContent = state.status;
+        }
+    }
+    for (const save of state.body.querySelectorAll('.sbtw-save-status')) {
         if (save.textContent !== message) {
             save.textContent = message;
         }
-        save.dataset.state = state.draftError || state.syncError ? 'error' : saved.state;
+        save.dataset.state = saveState;
     }
-    const retry = state.body.querySelector('[data-focus-key="retry-save"]');
-    if (retry) {
+    for (const retry of state.body.querySelectorAll('[data-focus-key="retry-save"]')) {
         retry.hidden = !state.draftError && saved.state !== 'error';
         retry.disabled = Boolean(mutationTask);
         if (retry.hidden && document.activeElement === retry) {
@@ -376,7 +379,7 @@ async function discardRecovery() {
 }
 
 function recoveryControls() {
-    return el('details', { className: 'sbtw-recovery', attrs: {
+    const details = el('details', { className: 'sbtw-recovery', attrs: {
         'data-section-key': 'recovery', open: openSections.get('recovery') || (state.draftOwner && !state.draftReady) ? 'open' : null,
     } }, [
         el('summary', { text: 'Recovery', attrs: { 'data-focus-key': 'recovery' } }),
@@ -391,51 +394,64 @@ function recoveryControls() {
             }) : null,
         ]),
     ]);
+
+    const statusLines = el('div', { className: 'sbtw-status-lines' }, [
+        el('span', { className: 'sbtw-status', text: state.status, attrs: { role: 'status', 'aria-live': 'polite' } }),
+        el('span', { className: 'sbtw-save-status', attrs: { role: 'status', 'aria-live': 'polite' } }),
+        retrySaveButton(),
+    ]);
+
+    const modeNotice = api.getStorageMode() === 'extension' ? el('p', {
+        className: 'sbtw-storage-mode sbtw-hint',
+        text: 'Extension storage: use one tab/device at a time. Server plugin optional for concurrent editing.',
+    }) : null;
+
+    const section = el('div', { className: 'sbtw-recovery-section' }, [
+        statusLines,
+        modeNotice,
+        details,
+    ]);
+    if (details.attributes?.open) {
+        section.attributes.open = details.attributes.open;
+    }
+    return section;
+}
+
+function retrySaveButton() {
+    const saved = api.getSaveStatus(state.session?.id);
+    const hidden = !state.draftError && saved.state !== 'error';
+    return button('Retry save', 'sbtw-btn sbtw-btn-quiet', async () => {
+        if (mutationTask) {
+            return;
+        }
+        const sessionId = state.session?.id;
+        const body = state.body;
+        if (!state.draftReady && state.draftOwner) {
+            loadDraft(state.session);
+            render();
+            if (!state.draftReady) {
+                return;
+            }
+        }
+        if (state.draftReady && !saveDraft()) {
+            return;
+        }
+        try {
+            await api.flushFeed(sessionId);
+            if (state.body === body && state.loadFailure?.kind === 'save') {
+                await reopenFeed();
+            }
+        } catch (error) {
+            if (state.session?.id === sessionId) {
+                report(error.message || 'Changes could not be saved.', 'error');
+            }
+        }
+        patchStatus();
+    }, { focusKey: 'retry-save', hidden: hidden ? 'hidden' : null });
 }
 
 function statusBar() {
-    return el('div', { className: 'sbtw-workspace-status' }, [
-        state.busy || state.opening
-            ? button('Stop', 'sbtw-btn', stopWork, { iconName: 'fa-stop', focusKey: 'refresh', disabled: !state.opening && workController?.signal.aborted })
-            : button('Refresh', 'sbtw-btn', () => void refresh(), { iconName: 'fa-rotate', ariaLabel: 'Refresh timeline', focusKey: 'refresh', disabled: !state.feed || Boolean(state.loadFailure) || Boolean(mutationTask) }),
-        el('div', { className: 'sbtw-status-lines' }, [
-            el('span', { className: 'sbtw-status', text: state.status, attrs: { role: 'status', 'aria-live': 'polite' } }),
-            el('span', { className: 'sbtw-save-status', attrs: { role: 'status', 'aria-live': 'polite' } }),
-        ]),
-        button('Retry save', 'sbtw-btn sbtw-btn-quiet', async () => {
-            if (mutationTask) {
-                return;
-            }
-            const sessionId = state.session?.id;
-            const body = state.body;
-            if (!state.draftReady && state.draftOwner) {
-                loadDraft(state.session);
-                render();
-                if (!state.draftReady) {
-                    return;
-                }
-            }
-            if (state.draftReady && !saveDraft()) {
-                return;
-            }
-            try {
-                await api.flushFeed(sessionId);
-                if (state.body === body && state.loadFailure?.kind === 'save') {
-                    await reopenFeed();
-                }
-            } catch (error) {
-                if (state.session?.id === sessionId) {
-                    report(error.message || 'Changes could not be saved.', 'error');
-                }
-            }
-            patchStatus();
-        }, { focusKey: 'retry-save' }),
-        api.getStorageMode() === 'extension' ? el('span', {
-            className: 'sbtw-storage-mode sbtw-hint',
-            text: 'Extension storage: use one tab/device at a time. Server plugin optional for concurrent editing.',
-        }) : null,
-        recoveryControls(),
-    ]);
+    return composerBar(false);
 }
 
 const UNDO_WINDOW = 8000;
@@ -1330,7 +1346,7 @@ function quoteNode(post, repost) {
 
 function replyComposer(post) {
     if (!state.draftReady) {
-        return el('p', { className: 'sbtw-hint', text: 'Your saved draft needs attention. Use Recovery above to export it before discarding any versions.' });
+        return el('p', { className: 'sbtw-hint', text: 'Your saved draft needs attention. Use Recovery in Settings to export it before discarding any versions.' });
     }
     const me = personaAccount();
     const target = state.replyingTo ?? { postId: post.id, parentInteractionId: null };
@@ -1491,8 +1507,11 @@ function attachMentionPicker(field) {
     field.addEventListener('blur', () => setTimeout(close, 150));
 }
 
-/** Attachments and posting stay local to the composer; model work has a shared status bar. */
-function composerBar(postField) {
+function composerBar(canPost, postField = null) {
+    if (typeof canPost !== 'boolean') {
+        postField = canPost;
+        canPost = Boolean(postField);
+    }
     const picker = el('input', { attrs: { type: 'file', accept: 'image/*', hidden: 'hidden' } });
     picker.addEventListener('change', async () => {
         const file = picker.files?.[0];
@@ -1528,12 +1547,36 @@ function composerBar(postField) {
 
     return el('div', { className: 'sbtw-composer-bar' }, [
         picker,
-        button('Image', 'sbtw-btn sbtw-btn-quiet', () => picker.click(), { iconName: 'fa-image' }),
-        api.getSettings().polls && !state.draft.poll
+        canPost ? button('Image', 'sbtw-btn sbtw-btn-quiet', () => picker.click(), { iconName: 'fa-image' }) : null,
+        canPost && api.getSettings().polls && !state.draft.poll
             ? button('Poll', 'sbtw-btn sbtw-btn-quiet', () => { state.draft.poll = ['', '']; saveDraft(); render(); }, { iconName: 'fa-square-poll-vertical' })
             : null,
+        // While the model works the same slot becomes Stop: a refresh is a request, not a commitment.
+        state.busy || state.opening
+            ? button('Stop', 'sbtw-btn', stopWork, {
+                iconName: 'fa-stop',
+                title: 'Stop the model; whatever has landed stays',
+                ariaLabel: 'Stop',
+                focusKey: 'refresh',
+                disabled: !state.opening && workController?.signal.aborted,
+            })
+            : button('Refresh', 'sbtw-btn', () => void refresh(), {
+                iconName: 'fa-rotate',
+                title: 'Ask the model for new activity',
+                ariaLabel: 'Refresh timeline',
+                focusKey: 'refresh',
+                disabled: !state.feed || Boolean(state.loadFailure) || Boolean(mutationTask),
+            }),
         el('span', { className: 'sbtw-spacer' }),
-        button('Post', 'sbtw-btn sbtw-btn-primary', () => publish(postField.value), { focusKey: 'publish', disabled: state.imagePending || Boolean(mutationTask) }),
+        // Live region: progress updates are announced without stealing focus.
+        el('span', {
+            className: 'sbtw-status',
+            text: state.status,
+            attrs: { role: 'status', 'aria-live': 'polite' },
+        }),
+        el('span', { className: 'sbtw-save-status', attrs: { role: 'status', 'aria-live': 'polite' } }),
+        retrySaveButton(),
+        canPost && postField ? button('Post', 'sbtw-btn sbtw-btn-primary', () => publish(postField.value), { focusKey: 'publish', disabled: state.imagePending || Boolean(mutationTask) }) : null,
     ]);
 }
 
@@ -1542,10 +1585,14 @@ function composer() {
     if (!me) {
         return el('div', { className: 'sbtw-composer' }, [
             el('div', { className: 'sbtw-empty', text: 'Set a persona to post. Everything else still works.' }),
+            composerBar(false),
         ]);
     }
     if (!state.draftReady) {
-        return el('p', { className: 'sbtw-composer sbtw-hint', text: 'Your saved draft needs attention. Use Recovery above to export it before discarding any versions.' });
+        return el('div', { className: 'sbtw-composer' }, [
+            el('p', { className: 'sbtw-hint', text: 'Your saved draft needs attention. Use Recovery in Settings to export it before discarding any versions.' }),
+            composerBar(false),
+        ]);
     }
 
     const field = el('textarea', {
@@ -1620,7 +1667,7 @@ function composer() {
             avatarNode(me, 'md'),
             el('div', { className: 'sbtw-post-main' }, [field, extras]),
         ]),
-        composerBar(field),
+        composerBar(true, field),
     ]);
 }
 
@@ -2622,6 +2669,7 @@ function settingsView() {
             'Zero turns it off. Nothing happens while SillyBunny is closed.'),
         ]),
 
+        recoveryControls(),
         // Fenced and last, never inside a composer bar: that container drops button labels when narrow.
         el('div', { className: 'sbtw-danger-zone', attrs: { role: 'group', 'aria-labelledby': 'sbtw-danger-title' } }, [
             el('h3', { text: 'Reset or delete', attrs: { id: 'sbtw-danger-title' } }),
@@ -2905,7 +2953,6 @@ function render() {
         state.body.classList.add('sbtw-shell-error');
         const failure = state.loadFailure;
         state.body.replaceChildren(
-            statusBar(),
             ...(state.session && !state.opening ? [sessionBar()] : []),
             el('h3', { text: state.opening ? 'Opening Hopper...' : failure?.kind === 'feed' ? 'The saved timeline could not be read' : failure?.kind === 'save' ? 'Latest changes could not be saved' : 'The timeline could not be opened' }),
             ...(failure ? [
@@ -2969,7 +3016,7 @@ function render() {
     const viewKey = `${sessionKey}:${state.view}:${state.profileKey ?? ''}`;
     const changedView = state.body.dataset.viewKey !== viewKey;
     state.body.dataset.viewKey = viewKey;
-    state.body.replaceChildren(...(rail ? [nav, statusBar(), main, rail] : [nav, statusBar(), main]));
+    state.body.replaceChildren(...(rail ? [nav, main, rail] : [nav, main]));
     patchStatus();
     main.scrollTop = scrollPositions.get(scrollKey) ?? 0;
     for (const selector of ['.sbtw-invites', '.sbtw-rail', '.sbtw-trends']) {

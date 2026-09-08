@@ -143,10 +143,9 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
 .sbtw-shell {
     display: grid;
     grid-template-columns: minmax(0, 42rem) 17rem;
-    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
     grid-template-areas:
         'nav nav'
-        'status status'
         'main rail';
     justify-content: center;
     gap: var(--sbtw-gap);
@@ -257,7 +256,6 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
         grid-template-columns: minmax(0, 1fr);
         grid-template-areas:
             'nav'
-            'status'
             'main';
         justify-content: stretch;
     }
@@ -1107,36 +1105,13 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
     }
 }
 
-.sbtw-workspace-status {
-    grid-area: status;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem;
-    width: 100%;
-    min-width: 0;
-    padding-bottom: 0.5rem;
-    border-bottom: 1px solid var(--sbtw-divider);
-    text-align: left;
-}
-
-.sbtw-workspace-status > .sbtw-btn {
-    flex: none;
-}
-
-.sbtw-status-lines {
-    display: flex;
-    flex-direction: column;
-    flex: 1 1 12rem;
-    min-width: 0;
-    max-height: 25dvh;
-    overflow-y: auto;
-    overflow-wrap: anywhere;
-}
-
 .sbtw-status,
 .sbtw-save-status {
-    white-space: normal;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--sbtw-muted);
     font-size: 0.85em;
 }
@@ -1150,19 +1125,27 @@ body:has(> #sheld[data-sbtw-mode='on']) :is(
 }
 
 .sbtw-storage-mode {
-    flex: 1 1 100%;
-    min-width: 0;
+    margin-block: 0.5rem;
     overflow-wrap: anywhere;
 }
 
+.sbtw-recovery-section {
+    margin-top: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
 .sbtw-recovery {
-    flex: 1 1 100%;
-    min-width: 0;
-    overflow-wrap: anywhere;
+    padding: 0.8rem;
+    border: 1px solid var(--sbtw-divider);
+    border-radius: var(--sbtw-radius, 12px);
+    background: var(--sbtw-surface-alt, rgba(0, 0, 0, 0.1));
 }
 
 .sbtw-recovery > summary {
     cursor: pointer;
+    font-weight: 600;
     width: fit-content;
     min-height: 44px;
     padding-block: 0.5rem;

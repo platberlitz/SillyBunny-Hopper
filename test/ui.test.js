@@ -29,6 +29,13 @@ function uiFixture(overrides = {}) {
             this.classList = { add() {}, remove() {}, toggle() {} };
             this.isConnected = true;
         }
+        get textContent() {
+            if (this._textContent !== undefined) return this._textContent;
+            return this.children.map(child => child.textContent ?? '').join('');
+        }
+        set textContent(value) {
+            this._textContent = value;
+        }
         setAttribute(key, value) {
             this.attributes[key] = value;
             if (key.startsWith('data-')) this.dataset[key.slice(5).replace(/-([a-z])/g, (_, char) => char.toUpperCase())] = value;
@@ -113,7 +120,7 @@ function uiFixture(overrides = {}) {
         globalThis.ui = { state, startFeed, openFeed, closeFeed, unmountAll, loadDraft, saveDraft,
             downloadRecovery, discardDraft, discardRecovery, recoveryControls, composer, replyComposer,
             publish, addReply, syncVisibleFeed, resetTimeline, deleteReply, deletePost, setAccounts,
-            replyDrafts, unsavedDrafts, undoToast, statusBar, patchStatus,
+            replyDrafts, unsavedDrafts, undoToast, statusBar, patchStatus, render, composerBar, settingsView,
             get undoRevision() { return undoRevision; },
             get mutationTask() { return mutationTask; },
         };`, context);
@@ -164,7 +171,8 @@ test('startup renders its loading shell before storage and never reads drafts be
     assert.equal(events.some(([kind]) => kind === 'session' || kind === 'read-draft'), false);
     gate.resolve();
     assert.equal(await opening, true);
-    assert.match(events.filter(([kind]) => kind === 'render').at(-1)[3].querySelector('.sbtw-storage-mode').textContent, /^Extension storage:/);
+    assert.match(ui.recoveryControls().querySelector('.sbtw-storage-mode').textContent, /^Extension storage:/);
+    assert.equal(events.filter(([kind]) => kind === 'render').at(-1)[3].querySelector('.sbtw-storage-mode'), null);
     assert.ok(events.findIndex(([kind]) => kind === 'session') < events.findIndex(([kind]) => kind === 'read-draft'));
     await ui.closeFeed();
     assert.equal(fixture.listeners.size, 0);
@@ -201,12 +209,13 @@ test('extension guidance stays separate from progress, save errors and recovery 
         });
         fixture.ready();
         const { ui } = fixture;
-        const bar = ui.statusBar();
-        ui.state.body.append(bar);
-        const guidance = bar.querySelector('.sbtw-storage-mode');
+        const bar = ui.composerBar(false);
+        const recovery = ui.recoveryControls();
+        ui.state.body.append(bar, recovery);
+        const guidance = recovery.querySelector('.sbtw-storage-mode');
         if (mode === 'extension') {
             assert.equal(guidance.textContent, 'Extension storage: use one tab/device at a time. Server plugin optional for concurrent editing.');
-            assert.equal(guidance.parentElement, bar, 'mode guidance stays outside the scrolling error text');
+            assert.equal(guidance.parentElement, recovery, 'mode guidance stays in recovery controls');
             assert.equal(guidance.hasAttribute('aria-live'), false, 'mode guidance is not a repeated announcement');
         } else {
             assert.equal(guidance, null, `${mode} must not claim extension storage`);
@@ -217,7 +226,7 @@ test('extension guidance stays separate from progress, save errors and recovery 
         assert.equal(bar.querySelector('.sbtw-save-status').textContent, 'Pending recovery needs attention.');
         assert.equal(bar.querySelector('.sbtw-save-status').dataset.state, 'error');
         assert.equal(bar.querySelector('[data-focus-key="retry-save"]').hidden, false);
-        assert.ok(bar.querySelector('[data-focus-key="Export recovery"]'));
+        assert.ok(recovery.querySelector('[data-focus-key="Export recovery"]'));
         ui.state.draftError = 'Your draft could not be saved. Keep this tab open.';
         ui.patchStatus();
         assert.equal(bar.querySelector('.sbtw-save-status').textContent, ui.state.draftError);
@@ -225,7 +234,7 @@ test('extension guidance stays separate from progress, save errors and recovery 
         ui.state.syncError = 'The saved timeline could not be read.';
         ui.patchStatus();
         assert.equal(bar.querySelector('.sbtw-save-status').textContent, ui.state.syncError);
-        assert.equal(bar.querySelector('.sbtw-storage-mode'), guidance);
+        assert.equal(recovery.querySelector('.sbtw-storage-mode'), guidance);
     }
 });
 

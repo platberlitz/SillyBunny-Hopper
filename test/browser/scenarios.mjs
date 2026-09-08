@@ -4,7 +4,7 @@ import { account, sessionId, imageBase64 } from './fixtures.mjs';
 const composer = page => page.locator('[data-focus-key="post-composer"]');
 const key = (page, value) => page.locator(`[data-focus-key="${value}"]`);
 const feed = harness => (harness.control.pluginAvailable ? harness.store.value : JSON.parse(harness.hostFiles.get('/user/files/hopper-store.json'))).feeds[sessionId];
-const saved = page => page.waitForFunction(() => document.querySelector('.sbtw-save-status')?.dataset.state === 'saved');
+const saved = page => page.waitForFunction(() => (document.querySelector('.sbtw-save-status')?.dataset.state ?? document.querySelector('.sbtw-shell')?.dataset.saveState ?? window.hopperHarness?.api?.getSaveStatus()?.state) === 'saved');
 const flush = async page => { await page.evaluate(() => hopperHarness.api.flushFeed()); await saved(page); };
 const text = async (locator, pattern) => assert.match(await locator.innerText(), pattern);
 const focus = async locator => assert.equal(await locator.evaluate(node => node === document.activeElement), true);
@@ -191,6 +191,7 @@ export const scenarios = [
         await recoveryTab.locator('#sbtw-launch-button').click();
         await key(recoveryTab, 'retry-save').waitFor();
         await text(recoveryTab.locator('.sbtw-save-status'), /changed on another device.*kept/);
+        await key(recoveryTab, 'nav:settings').click();
         await key(recoveryTab, 'recovery').click();
         const reopened = await exportRecovery(recoveryTab);
         assert.equal(reopened.current.base.settings.sessions[sessionId].personaProfile.bio, values[winner]);
@@ -354,6 +355,7 @@ export const scenarios = [
         await key(page, 'publish').click();
         await page.evaluate(() => hopperHarness.api.flushFeed().catch(() => {}));
         await composer(page).fill('Synthetic draft kept after discarding pending changes.');
+        await key(page, 'nav:settings').click();
         await key(page, 'recovery').click();
         harness.control.failWrites = false;
         page.once('dialog', dialog => dialog.accept());
@@ -378,15 +380,19 @@ export const scenarios = [
         });
         await page.reload({ waitUntil: 'networkidle' });
         await page.locator('#sbtw-launch-button').click();
+        await key(page, 'nav:settings').click();
         await page.getByRole('button', { name: 'Discard draft versions', exact: true }).waitFor();
+        await key(page, 'nav:timeline').click();
         assert.equal(await composer(page).count(), 0, 'conflicting drafts must block editing');
         await text(page.locator('.sbtw-save-status'), /different drafts/);
+        await key(page, 'nav:settings').click();
         const exported = await exportRecovery(page);
         assert.equal(exported.account, account);
         assert.ok(exported.drafts.some(item => item.value?.draft.text === 'Synthetic draft version one.'));
         assert.ok(exported.drafts.some(item => item.value?.draft.text === 'Synthetic draft version two.'));
         page.once('dialog', dialog => dialog.accept());
         await page.getByRole('button', { name: 'Discard draft versions', exact: true }).click();
+        await key(page, 'nav:timeline').click();
         await composer(page).waitFor();
         assert.equal(await composer(page).inputValue(), '');
         await saved(page);
@@ -453,8 +459,10 @@ scenarios.push(
     ['standalone-first-launch', async (page, harness) => {
         const original = harness.hostFiles.get('/user/files/hopper-store.json');
         await open(page, harness.origin);
+        await key(page, 'nav:settings').click();
         await text(page.locator('.sbtw-storage-mode'), /Extension storage: use one tab\/device at a time.*Server plugin optional/);
         assert.equal(await page.locator('.sbtw-storage-mode').isVisible(), true);
+        await key(page, 'nav:timeline').click();
         assert.equal(await key(page, 'retry-save').isVisible(), false, 'the information hint is not a save failure');
         assert.equal(feed(harness).posts.length, 2);
         assert.deepEqual(feed(harness), JSON.parse(original).feeds[sessionId], 'marking the timeline seen must preserve its posts and replies');
@@ -478,6 +486,7 @@ scenarios.push(
         await page.evaluate(() => hopperHarness.api.flushFeed().catch(() => {}));
         await text(page.locator('.sbtw-save-status'), /file could not be saved \(503\).*kept for recovery/);
         assert.equal(harness.hostFiles.get('/user/files/hopper-store.json'), original);
+        await key(page, 'nav:settings').click();
         await key(page, 'recovery').click();
         const recovery = await exportRecovery(page);
         assert.equal(recovery.account, account);
