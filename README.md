@@ -1,3 +1,10 @@
+> [!CAUTION]
+> # DEPRECATED - Updates are now in [Neconyan](https://github.com/platberlitz/Neconyan)
+>
+> ### SillyBunny Hopper is now 'Meower' in [Neconyan](https://github.com/platberlitz/Neconyan), and all future updates happen there.
+>
+> ### Since I no longer use vanilla SillyTavern, this standalone extension will no longer be maintained. Feel free to fork it if you want to keep it going for SillyTavern users.
+
 # SillyBunny Hopper
 
 A pretend social timeline for a SillyBunny cast. Each timeline belongs to a persona and has its own profiles, invited characters, follows and history. **Refresh** asks the model for a batch of posts and reactions; everything else is done by hand.
